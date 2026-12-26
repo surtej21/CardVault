@@ -1,7 +1,5 @@
 package com.example.cardvault
 
-import java.util.Calendar
-
 object SecurityAudit {
 
     data class AuditResult(
@@ -35,22 +33,7 @@ object SecurityAudit {
         }
     }
 
-    fun isCardExpiringSoon(expiry: String): Boolean {
-        if (expiry.isBlank()) return false
-        val parts = expiry.split("/", "-")
-        if (parts.size != 2) return false
-        val month = parts[0].trim().toIntOrNull() ?: return false
-        val yearPart = parts[1].trim().toIntOrNull() ?: return false
-        val year = if (yearPart < 100) 2000 + yearPart else yearPart
-
-        val cal = Calendar.getInstance()
-        val currentYear = cal.get(Calendar.YEAR)
-        val currentMonth = cal.get(Calendar.MONTH) + 1
-
-        if (year < currentYear) return true
-        if (year == currentYear && month <= currentMonth + 2) return true
-        return false
-    }
+    fun isCardExpiringSoon(expiry: String): Boolean = cardAlert(expiry) != null
 
     fun audit(entries: List<VaultStore.Entry>): AuditResult {
         if (entries.isEmpty()) {
@@ -91,7 +74,7 @@ object SecurityAudit {
         val recs = mutableListOf<String>()
         if (reusedCount > 0) recs.add("$reusedCount repeated passwords")
         if (weakCount > 0) recs.add("$weakCount passwords with low entropy")
-        if (expiringCount > 0) recs.add("$expiringCount cards near expiration")
+        if (expiringCount > 0) recs.add("$expiringCount cards expired or expiring soon")
 
         return AuditResult(
             score = finalScore,

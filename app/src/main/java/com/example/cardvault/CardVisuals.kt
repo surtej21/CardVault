@@ -2,460 +2,308 @@ package com.example.cardvault
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Shader
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
+import android.text.TextPaint
 import android.text.TextUtils
-import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.View
-import android.widget.FrameLayout
-import android.widget.LinearLayout
+import android.view.ViewOutlineProvider
 import kotlin.math.abs
-import kotlin.math.min
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 object CardVisuals {
 
-    enum class CardBrand(val displayName: String) {
-        VISA("VISA"),
-        MASTERCARD("Mastercard"),
-        AMEX("AMEX"),
-        DISCOVER("Discover"),
-        RUPAY("RuPay"),
-        VAULT("Card")
+    enum class CardBrand(
+        val displayName: String,
+        internal val stock: Int,
+        internal val background: Int
+    ) {
+        VISA("VISA", 2, 0xffd8d2c0.toInt()),
+        MASTERCARD("Mastercard", 1, 0xff88422f.toInt()),
+        AMEX("AMEX", 0, 0xff233949.toInt()),
+        DISCOVER("Discover", 1, 0xff663f29.toInt()),
+        RUPAY("RuPay", 0, 0xff164d47.toInt()),
+        VAULT("Card", 0, 0xff393b3c.toInt())
     }
 
-    private data class CardTheme(
-        val start: Int,
-        val end: Int,
-        val accent: Int
-    )
-
+    /**
+     * A local estimate, never a validity check. Some ranges are shared or co-badged.
+     * Prefer specific prefixes over broad ones and leave unresolved overlaps unbranded.
+     */
     fun detectBrand(cardNumber: String): CardBrand {
-        val clean = cardNumber.filter { it.isDigit() }
+        val digits = cardNumber.filterNot { it == '-' || it.isWhitespace() }
+        if (digits.length !in 6..19 || digits.any { it !in '0'..'9' }) return CardBrand.VAULT
+        val prefix = digits.take(6).toInt()
         return when {
-            clean.startsWith("4") -> CardBrand.VISA
-            clean.matches(Regex("^(5[1-5]|2[2-7]).*")) -> CardBrand.MASTERCARD
-            clean.startsWith("34") || clean.startsWith("37") -> CardBrand.AMEX
-            clean.startsWith("6011") || clean.startsWith("65") -> CardBrand.DISCOVER
-            clean.matches(Regex("^(60|65|81|82).*")) -> CardBrand.RUPAY
+            prefix in 400000..499999 -> CardBrand.VISA
+            prefix in 510000..559999 || prefix in 222100..272099 -> CardBrand.MASTERCARD
+            prefix in 340000..349999 || prefix in 370000..379999 -> CardBrand.AMEX
+            prefix in 601100..601199 || prefix in 644000..649999 -> CardBrand.DISCOVER
+            prefix in 508000..508999 || prefix in 600000..609999 ||
+                prefix in 652100..652299 || prefix in 810000..829999 -> CardBrand.RUPAY
+            // Other 65 and 622 prefixes cannot reliably identify a single network offline.
             else -> CardBrand.VAULT
         }
     }
 
-    /** Metal stock, not a color wheel: graphite, gunmetal, slate, bronze. */
-    private fun themeFor(context: Context, brand: CardBrand, id: String): CardTheme = when (brand) {
-        CardBrand.VISA -> CardTheme(
-            Color.rgb(40, 44, 52), Color.rgb(12, 14, 18), Color.rgb(214, 220, 230)
-        )
-        CardBrand.MASTERCARD -> CardTheme(
-            Color.rgb(46, 41, 34), Color.rgb(18, 15, 12), Color.rgb(214, 181, 126)
-        )
-        CardBrand.AMEX -> CardTheme(
-            Color.rgb(33, 43, 47), Color.rgb(10, 16, 19), Color.rgb(169, 198, 204)
-        )
-        CardBrand.DISCOVER -> CardTheme(
-            Color.rgb(49, 39, 27), Color.rgb(20, 15, 10), Color.rgb(226, 192, 138)
-        )
-        CardBrand.RUPAY -> CardTheme(
-            Color.rgb(31, 43, 37), Color.rgb(10, 17, 14), Color.rgb(184, 205, 184)
-        )
-        CardBrand.VAULT -> {
-            val hashed = abs(id.hashCode()) % 2
-            if (hashed == 0) CardTheme(
-                Color.rgb(39, 41, 47), Color.rgb(13, 14, 17), VaultTheme.accent
-            ) else CardTheme(
-                Color.rgb(35, 42, 50), Color.rgb(12, 16, 21), Color.rgb(159, 176, 196)
-            )
-        }
-    }
+    fun mark(context: Context, index: Int): View = object : View(context) {
+        private val stock = Math.floorMod(index, 3)
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    fun createCardWidget(
-        context: Context,
-        entry: VaultStore.Entry,
-        isExpanded: Boolean,
-        onToggleExpand: () -> Unit
-    ): View {
-        val brand = detectBrand(entry.cardNumber)
-        val theme = themeFor(context, brand, entry.id)
-        val dp = { n: Int -> VaultTheme.dp(context, n) }
-
-        val card = FrameLayout(context).apply {
-            background = MetalPlateDrawable(context, theme.start, theme.end, theme.accent, 20)
-            clipToOutline = true
-            elevation = dp(8).toFloat()
-            isClickable = true
-            isFocusable = true
-            contentDescription = "${entry.title.ifBlank { "Payment card" }}, ${brand.displayName}. Tap for details."
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onToggleExpand()
-            }
-            VaultTheme.applySpringTouch(this)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(178)).apply { bottomMargin = dp(4) }
-        }
-
-        val content = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(15), dp(18), dp(13))
-        }
-        card.addView(content, FrameLayout.LayoutParams(-1, -1))
-
-        val top = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        top.addView(VaultUi.text(context, entry.title.ifBlank { "Payment card" }, 15f, Color.WHITE, 600, heading = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(BrandLogoView(context, brand), LinearLayout.LayoutParams(dp(66), dp(24)).apply {
-            gravity = Gravity.CENTER_VERTICAL
-        })
-        content.addView(top, LinearLayout.LayoutParams(-1, -2))
-
-        val chipRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(15), 0, 0)
-        }
-        chipRow.addView(EmvChipView(context), LinearLayout.LayoutParams(dp(40), dp(30)))
-        chipRow.addView(ContactlessView(context), LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-            marginStart = dp(10)
-        })
-        chipRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-        chipRow.addView(VaultUi.text(
-            context,
-            if (isExpanded) "DETAILS OPEN" else "PRIVATE",
-            8.5f, theme.accent, 700, letterSpacing = 0.2f
-        ))
-        content.addView(chipRow, LinearLayout.LayoutParams(-1, -2))
-
-        val digits = entry.cardNumber.filter { it.isDigit() }
-        val formatted = if (digits.length >= 4) {
-            "••••  ••••  ••••  ${digits.takeLast(4)}"
-        } else {
-            "••••  ••••  ••••  ••••"
-        }
-        content.addView(VaultUi.text(
-            context, formatted, 20f, Color.WHITE, 500, heading = true, letterSpacing = 0.05f
-        ).apply {
-            typeface = VaultTheme.mono(context)
-            setPadding(0, dp(12), 0, 0)
-        }, LinearLayout.LayoutParams(-1, -2))
-
-        content.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-
-        content.addView(View(context).apply {
-            setBackgroundColor(Color.argb(
-                44, Color.red(theme.accent), Color.green(theme.accent), Color.blue(theme.accent)
-            ))
-        }, LinearLayout.LayoutParams(-1, dp(1)).apply { bottomMargin = dp(9) })
-
-        val bottom = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-        }
-        val holder = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        holder.addView(VaultUi.text(context, "CARDHOLDER", 8f, Color.argb(160, 255, 255, 255), 600, letterSpacing = 0.18f))
-        holder.addView(VaultUi.text(
-            context,
-            entry.cardholderName.ifBlank { "Your name" }.uppercase(),
-            12f, Color.WHITE, 550, letterSpacing = 0.03f
-        ).apply { setPadding(0, dp(3), 0, 0) })
-        bottom.addView(holder, LinearLayout.LayoutParams(0, -2, 1f))
-
-        val expiry = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-        }
-        expiry.addView(VaultUi.text(context, "EXPIRES", 8f, Color.argb(160, 255, 255, 255), 600, letterSpacing = 0.18f, gravity = Gravity.END))
-        expiry.addView(VaultUi.text(
-            context,
-            entry.expiry.ifBlank { "••/••" },
-            12f, Color.WHITE, 600, heading = true, letterSpacing = 0.04f, gravity = Gravity.END
-        ).apply { setPadding(0, dp(3), 0, 0) })
-        bottom.addView(expiry, LinearLayout.LayoutParams(-2, -2))
-        content.addView(bottom, LinearLayout.LayoutParams(-1, -2))
-
-        return card
-    }
-
-    fun createBankWidget(
-        context: Context,
-        entry: VaultStore.Entry,
-        isExpanded: Boolean,
-        onToggleExpand: () -> Unit
-    ): View {
-        val dp = { n: Int -> VaultTheme.dp(context, n) }
-        val theme = bankTheme(entry.id)
-        val account = entry.customFields["Account number"].orEmpty().ifBlank { entry.cardNumber }
-        val last4 = account.filter { it.isDigit() }.takeLast(4).ifBlank { "••••" }
-
-        val card = FrameLayout(context).apply {
-            background = MetalPlateDrawable(context, theme.start, theme.end, theme.accent, 20)
-            clipToOutline = true
-            elevation = dp(8).toFloat()
-            isClickable = true
-            isFocusable = true
-            contentDescription = "${entry.title}, bank account ending $last4. Tap for details."
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onToggleExpand()
-            }
-            VaultTheme.applySpringTouch(this)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(152)).apply { bottomMargin = dp(4) }
-        }
-
-        val content = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(17), dp(13), dp(17), dp(12))
-        }
-        card.addView(content, FrameLayout.LayoutParams(-1, -1))
-
-        val top = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        top.addView(VaultUi.articleMark(context, entry.title, theme.accent, 36))
-        val nameCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(11), 0, 0, 0)
-        }
-        nameCol.addView(VaultUi.text(context, entry.title.ifBlank { "Bank account" }, 14.5f, Color.WHITE, 600).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        nameCol.addView(VaultUi.text(context, "BANK ACCOUNT", 8.5f, Color.argb(160, 255, 255, 255), 600, letterSpacing = 0.16f).apply {
-            setPadding(0, dp(3), 0, 0)
-        })
-        top.addView(nameCol, LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(VaultUi.icon(context, R.drawable.ic_bank, Color.argb(190, 255, 255, 255), 18), LinearLayout.LayoutParams(dp(18), dp(18)))
-        content.addView(top, LinearLayout.LayoutParams(-1, -2))
-
-        content.addView(VaultUi.text(context, "ACCOUNT NUMBER", 8f, Color.argb(160, 255, 255, 255), 600, letterSpacing = 0.18f).apply {
-            setPadding(0, dp(12), 0, 0)
-        })
-        content.addView(VaultUi.text(
-            context, "••••  ••••  ${last4.take(4)}", 18f, Color.WHITE, 500, heading = true, letterSpacing = 0.07f
-        ).apply {
-            typeface = VaultTheme.mono(context)
-            setPadding(0, dp(4), 0, 0)
-        })
-        content.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-
-        content.addView(View(context).apply {
-            setBackgroundColor(Color.argb(
-                40, Color.red(theme.accent), Color.green(theme.accent), Color.blue(theme.accent)
-            ))
-        }, LinearLayout.LayoutParams(-1, dp(1)).apply { bottomMargin = dp(8) })
-
-        val bottom = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        bottom.addView(VaultUi.text(context, "SECURED ON THIS DEVICE", 8.5f, Color.argb(170, 255, 255, 255), 600, letterSpacing = 0.1f), LinearLayout.LayoutParams(0, -2, 1f))
-        bottom.addView(VaultUi.icon(
-            context,
-            if (isExpanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
-            Color.argb(200, 255, 255, 255), 17
-        ))
-        content.addView(bottom, LinearLayout.LayoutParams(-1, -2))
-
-        return card
-    }
-
-    private data class BankTheme(val start: Int, val end: Int, val accent: Int)
-
-    private fun bankTheme(id: String): BankTheme = when (abs(id.hashCode()) % 3) {
-        0 -> BankTheme(Color.rgb(36, 42, 52), Color.rgb(12, 15, 20), Color.rgb(142, 154, 171))
-        1 -> BankTheme(Color.rgb(46, 40, 32), Color.rgb(17, 14, 10), Color.rgb(201, 168, 107))
-        else -> BankTheme(Color.rgb(32, 42, 38), Color.rgb(10, 15, 13), Color.rgb(143, 179, 154))
-    }
-
-    /**
-     * Brushed metal plate: a quiet vertical falloff, fine diagonal grain, a
-     * top-left sheen, and a one-pixel metal edge in the card's accent.
-     */
-    private class MetalPlateDrawable(
-        context: Context,
-        private val start: Int,
-        private val end: Int,
-        private val accent: Int,
-        radiusDp: Int
-    ) : android.graphics.drawable.Drawable() {
-        private val density = context.resources.displayMetrics.density
-        private val radius = radiusDp * density
-        private val base = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val sheen = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val brush = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1f
-            color = Color.argb(7, 255, 255, 255)
-        }
-        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1f * density
-        }
-        private val rect = RectF()
-        private val path = Path()
-
-        override fun draw(canvas: Canvas) {
-            if (bounds.isEmpty) return
-            rect.set(bounds)
-            path.reset()
-            path.addRoundRect(rect, radius, radius, Path.Direction.CW)
-
-            base.shader = LinearGradient(
-                rect.left, rect.top, rect.right, rect.bottom,
-                start, end, Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(rect, radius, radius, base)
-            base.shader = null
-
+        override fun onDraw(canvas: Canvas) {
+            val scale = minOf(width, height) / 43f
             canvas.save()
-            canvas.clipPath(path)
-            val step = 3f * density
-            val span = rect.height()
-            var x = rect.left - span
-            while (x < rect.right) {
-                canvas.drawLine(x, rect.top, x + span, rect.bottom, brush)
-                x += step
-            }
+            canvas.translate(width / 2f, height / 2f)
+            canvas.scale(scale, scale)
+            paint.color = paper(stock)
+            canvas.drawCircle(0f, 0f, 21.5f, paint)
+            canvas.translate(-12f, -12f)
+            paint.color = ink(stock)
+            canvas.drawPath(symbols[stock], paint)
             canvas.restore()
-
-            sheen.shader = LinearGradient(
-                rect.left, rect.top, rect.left + rect.width() * 0.78f, rect.top + rect.height() * 0.95f,
-                Color.argb(26, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(rect, radius, radius, sheen)
-            sheen.shader = null
-
-            edge.color = Color.argb(
-                74, Color.red(accent), Color.green(accent), Color.blue(accent)
-            )
-            canvas.drawRoundRect(rect, radius, radius, edge)
-        }
-
-        override fun setAlpha(alpha: Int) { base.alpha = alpha }
-        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-            base.colorFilter = colorFilter
-            sheen.colorFilter = colorFilter
-        }
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
-    }
-
-    private class EmvChipView(context: Context) : View(context) {
-        private val dp = { n: Int -> VaultTheme.dp(context, n) }
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(1).toFloat()
-            color = Color.argb(140, 110, 82, 34)
-        }
-        private val rect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            val radius = dp(5).toFloat()
-            rect.set(0f, 0f, width.toFloat(), height.toFloat())
-            fill.shader = LinearGradient(
-                0f, 0f, width.toFloat(), height.toFloat(),
-                intArrayOf(Color.rgb(234, 215, 166), Color.rgb(185, 147, 79)),
-                null, Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(rect, radius, radius, fill)
-            fill.shader = null
-            canvas.drawRoundRect(rect, radius, radius, line)
-            val midY = height / 2f
-            canvas.drawLine(width * 0.25f, 0f, width * 0.25f, height.toFloat(), line)
-            canvas.drawLine(width * 0.75f, 0f, width * 0.75f, height.toFloat(), line)
-            canvas.drawLine(0f, midY, width.toFloat(), midY, line)
-            canvas.drawLine(width * 0.25f, height * 0.3f, width * 0.75f, height * 0.3f, line)
-            canvas.drawLine(width * 0.25f, height * 0.7f, width * 0.75f, height * 0.7f, line)
         }
     }
 
-    private class ContactlessView(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = VaultTheme.dp(context, 1.6f).toFloat()
-            color = Color.argb(180, 255, 255, 255)
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val rect = RectF()
-        override fun onDraw(canvas: Canvas) {
-            val cx = width * 0.1f
-            val cy = height / 2f
-            for (i in 0..2) {
-                val r = width * (0.22f + 0.19f * i)
-                rect.set(cx - r, cy - r, cx + r, cy + r)
-                canvas.drawArc(rect, -50f, 100f, false, paint)
+    private fun paper(stock: Int) = when (stock) {
+        0 -> CardBrand.AMEX.background
+        1 -> CardBrand.MASTERCARD.background
+        else -> CardBrand.VISA.background
+    }
+
+    private fun ink(stock: Int) = if (stock == 2) 0xff26261f.toInt() else 0xfff5f3ee.toInt()
+
+    // Decorative marks identify card artwork, independent of the payment network.
+    private val symbols by lazy {
+        listOf(
+            Path().apply {
+                moveTo(1f, 20f); lineTo(1f, 5f); lineTo(8f, 12f); lineTo(8f, 20f); close()
+                moveTo(10f, 20f); lineTo(10f, 10f); lineTo(17f, 3f); lineTo(17f, 20f); close()
+                moveTo(19f, 3f); lineTo(23f, 7f); lineTo(23f, 20f); lineTo(19f, 20f); close()
+            },
+            Path().apply {
+                moveTo(22f, 6f)
+                cubicTo(15f, -3f, 2f, 1f, 2f, 12f)
+                cubicTo(2f, 23f, 15f, 27f, 22f, 18f)
+                lineTo(14f, 18f)
+                cubicTo(6f, 18f, 6f, 6f, 14f, 6f); close()
+                moveTo(12f, 12f); lineTo(22f, 8f); lineTo(22f, 16f); close()
+            },
+            Path().apply {
+                moveTo(0f, 20f); lineTo(10f, 3f); lineTo(13f, 8f); lineTo(6f, 20f); close()
+                moveTo(8f, 20f); lineTo(15f, 8f); lineTo(23f, 20f); lineTo(17f, 20f)
+                lineTo(15f, 16f); lineTo(13f, 20f); close()
+            }
+        )
+    }
+
+    // The artwork is shared across the stack. All coordinates use the 344 × 216 design grid.
+    private val mountains by lazy {
+        List(59) { layer ->
+            Path().apply {
+                val decay = exp(-layer * 0.018)
+                for (x in 0..344 step 2) {
+                    val ridge = maxOf(0.0, 123 - abs(x - 251) * 1.04, 84 - abs(x - 191) * 0.89,
+                        98 - abs(x - 322) * 0.86, 28 - abs(x - 110) * 0.42)
+                    val texture = 5 * sin(x * 0.18 + layer * 0.04) + 2 * sin(x * 0.59) +
+                        1.6 * sin(x * 1.9 + layer * 0.3)
+                    val y = (165 + layer * 0.86 - (ridge + texture) * decay).toFloat()
+                    if (x == 0) moveTo(0f, y) else lineTo(x.toFloat(), y)
+                }
             }
         }
     }
 
-    private class BrandLogoView(context: Context, private val brand: CardBrand) : View(context) {
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+    private val stripes by lazy {
+        List(2) { stock ->
+            Path().apply {
+                repeat(46) { n ->
+                    if (stock == 0) {
+                        moveTo(95f + n * 3, -20f)
+                        lineTo(245f + n * 3, 200f)
+                    } else {
+                        moveTo(60f, 200f)
+                        quadTo(125f + n * 4, -10f, 320f + n * 3, -18f)
+                    }
+                }
+            }
+        }
+    }
+
+    private val contacts by lazy {
+        Path().apply {
+            for (edge in listOf(0f, 44f)) {
+                val a = if (edge == 0f) 12f else 32f
+                val b = if (edge == 0f) 18f else 26f
+                moveTo(edge, 10f); lineTo(a, 10f); lineTo(b, 5f); lineTo(b, 0f)
+                moveTo(edge, 22f); lineTo(a, 22f); lineTo(b, 28f); lineTo(b, 33f)
+                moveTo(edge, 16f); lineTo(a, 16f)
+                moveTo(a, 10f); lineTo(a, 22f)
+            }
+            moveTo(18f, 5f); lineTo(26f, 5f)
+            moveTo(18f, 28f); lineTo(26f, 28f)
+        }
+    }
+
+    internal class CardFace(context: Context, entry: VaultStore.Entry) : View(context) {
+        var back = false
+        private val shine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(-120f, 0f, 110f, 80f,
+                intArrayOf(0x00ffffff, 0x48ffffff, 0x00ffffff), null, Shader.TileMode.CLAMP)
+        }
+
+        private fun reflection(canvas: Canvas) {
+            val intensity = (abs(rotationY) / 12f + abs(rotationX) / 10f).coerceAtMost(1f)
+            if (intensity < 0.001f) return
+            shine.alpha = (intensity * 255).roundToInt()
+            val offset = 172f + rotationY.coerceIn(-12f, 12f) * 18f + rotationX * 6f
+            canvas.save()
+            canvas.translate(offset, 0f)
+            canvas.drawRect(-offset, 0f, 344f - offset, 216f, shine)
+            canvas.restore()
+        }
+
+        private fun drawReverse(canvas: Canvas) {
+            paint.style = Paint.Style.FILL
+            paint.color = 0xff161614.toInt()
+            canvas.drawRect(0f, 22f, 344f, 66f, paint)
+            paint.color = 0xffedeae0.toInt()
+            canvas.drawRoundRect(20f, 82f, 324f, 118f, 3f, 3f, paint)
+            paint.color = 0x246c6758
+            repeat(6) { canvas.drawRect(22f, 85f + 6f * it, 258f, 87f + 6f * it, paint) }
+            paint.color = 0xff252522.toInt()
+            paint.textSize = 17f
+            canvas.drawText("•••", 280f, 106f, paint)
+            canvas.drawText(title, 21f, 185f, issuer)
+            canvas.drawText(suffix, 322f, 185f, number)
+        }
+
+        private val brand = detectBrand(entry.cardNumber)
+        private val stock = brand.stock
+        private val alert = cardAlert(entry.expiry)?.label
+        private val alertPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (stock == 2) 0xff772e15.toInt() else 0xffffefbd.toInt()
+            textSize = 13f
+            typeface = VaultTheme.typeface(context, 650)
+        }
+        private val suffix = visibleSuffix(entry.cardNumber).let {
+            if (it.isNotEmpty()) "••  $it" else "••••"
+        }
+        private val issuer = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink(stock)
+            textSize = if (stock == 2) 22f else 18f
+            typeface = if (stock == 2) Typeface.SERIF else VaultTheme.typeface(context, 600)
+            letterSpacing = -0.04f
+        }
+        private val number = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink(stock)
+            textSize = 14f
             textAlign = Paint.Align.RIGHT
-            typeface = Typeface.create("sans-serif", Typeface.BOLD_ITALIC)
+            typeface = VaultTheme.typeface(context, 500)
         }
-        private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rect = RectF()
+        private val name = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink(stock)
+            textSize = 12f
+            letterSpacing = 0.14f
+            typeface = VaultTheme.typeface(context, 550)
+        }
+        private val network = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ink(stock)
+            textSize = if (brand == CardBrand.VISA) 24f else 17f
+            typeface = Typeface.create("sans-serif", Typeface.BOLD_ITALIC)
+            textAlign = Paint.Align.RIGHT
+            letterSpacing = -0.04f
+        }
+        private val title = TextUtils.ellipsize(entry.title, issuer, 189f, TextUtils.TruncateAt.END).toString()
+        private val holder = TextUtils.ellipsize(entry.cardholderName.uppercase(), name, 205f, TextUtils.TruncateAt.END).toString()
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        override fun onDraw(canvas: Canvas) {
-            when (brand) {
-                CardBrand.MASTERCARD -> {
-                    val r = height * 0.38f
-                    val cy = height / 2f
-                    circlePaint.color = Color.rgb(235, 0, 27)
-                    canvas.drawCircle(width * 0.38f, cy, r, circlePaint)
-                    circlePaint.color = Color.rgb(247, 158, 27)
-                    canvas.drawCircle(width * 0.62f, cy, r, circlePaint)
-                    circlePaint.color = Color.argb(230, 255, 95, 0)
-                    canvas.drawCircle(width * 0.5f, cy, r * 0.78f, circlePaint)
-                }
-                CardBrand.AMEX -> {
-                    rect.set(0f, height * 0.08f, width.toFloat(), height * 0.92f)
-                    circlePaint.color = Color.rgb(45, 111, 255)
-                    canvas.drawRoundRect(rect, height * 0.12f, height * 0.12f, circlePaint)
-                    textPaint.textSize = height * 0.42f
-                    textPaint.textAlign = Paint.Align.CENTER
-                    textPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-                    canvas.drawText("AMEX", width / 2f, height * 0.63f, textPaint)
-                }
-                CardBrand.DISCOVER -> {
-                    textPaint.textSize = height * 0.42f
-                    textPaint.letterSpacing = 0.04f
-                    canvas.drawText("DISCOVER", width.toFloat(), height * 0.66f, textPaint)
-                    circlePaint.color = Color.rgb(255, 126, 45)
-                    canvas.drawCircle(width * 0.94f, height * 0.24f, height * 0.06f, circlePaint)
-                }
-                CardBrand.RUPAY -> {
-                    textPaint.textSize = height * 0.5f
-                    textPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-                    textPaint.textAlign = Paint.Align.LEFT
-                    textPaint.color = Color.WHITE
-                    canvas.drawText("RuPay", 0f, height * 0.68f, textPaint)
-                }
-                CardBrand.VISA -> {
-                    textPaint.textSize = height * 0.56f
-                    textPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD_ITALIC)
-                    textPaint.letterSpacing = 0.02f
-                    canvas.drawText("VISA", width.toFloat(), height * 0.72f, textPaint)
-                }
-                CardBrand.VAULT -> {
-                    textPaint.textSize = height * 0.34f
-                    textPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
-                    textPaint.letterSpacing = 0.18f
-                    canvas.drawText("AURA", width.toFloat(), height * 0.62f, textPaint)
+        init {
+            contentDescription = listOfNotNull(entry.title, "${brand.displayName} $suffix", alert).joinToString(", ")
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, view.width * 15f / 344f)
                 }
             }
+            clipToOutline = true
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val w = MeasureSpec.getSize(widthMeasureSpec)
+            setMeasuredDimension(w, resolveSize((w / 1.59f).roundToInt(), heightMeasureSpec))
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.save()
+            canvas.scale(width / 344f, height / 216f)
+            canvas.drawColor(brand.background)
+            if (back) {
+                drawReverse(canvas)
+                reflection(canvas)
+                canvas.restore()
+                return
+            }
+            paint.style = Paint.Style.STROKE
+            paint.color = ink(stock)
+            paint.strokeWidth = 0.65f
+            if (stock == 2) {
+                mountains.forEachIndexed { i, path ->
+                    paint.alpha = (168 * (1 - i / 59f)).roundToInt()
+                    canvas.drawPath(path, paint)
+                }
+            } else {
+                paint.alpha = 48
+                canvas.drawPath(stripes[stock], paint)
+            }
+            paint.color = 0x36ffffff
+            paint.strokeWidth = 1f
+            canvas.drawRoundRect(0.5f, 0.5f, 343.5f, 215.5f, 14.5f, 14.5f, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = ink(stock)
+            canvas.save()
+            canvas.translate(21f, 20f)
+            canvas.drawPath(symbols[stock], paint)
+            canvas.restore()
+            canvas.drawText(title, 52f, 39f, issuer)
+            canvas.drawText(suffix, 323f, 37f, number)
+            alert?.let { canvas.drawText(it, 21f, 65f, alertPaint) }
+            drawChip(canvas)
+            canvas.drawText(holder, 21f, 187f, name)
+            if (brand == CardBrand.MASTERCARD) {
+                paint.color = 0xffea4830.toInt()
+                canvas.drawCircle(292f, 181f, 14f, paint)
+                paint.color = 0xddffa72c.toInt()
+                canvas.drawCircle(309f, 181f, 14f, paint)
+            } else if (brand != CardBrand.VAULT) {
+                canvas.drawText(brand.displayName, 323f, 191f, network)
+            }
+            reflection(canvas)
+            canvas.restore()
+        }
+
+        private fun drawChip(canvas: Canvas) {
+            canvas.save()
+            canvas.translate(21f, 87f)
+            paint.color = 0xffccba91.toInt()
+            canvas.drawRoundRect(0f, 0f, 44f, 33f, 6f, 6f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.color = 0xff756d59.toInt()
+            paint.strokeWidth = 0.85f
+            canvas.drawRoundRect(0f, 0f, 44f, 33f, 6f, 6f, paint)
+            canvas.drawPath(contacts, paint)
+            paint.color = ink(stock)
+            paint.strokeWidth = 1.5f
+            repeat(4) { i ->
+                val radius = 5f + 4f * i
+                canvas.drawArc(49f - radius, 16f - radius, 49f + radius, 16f + radius, -34f, 68f, false, paint)
+            }
+            paint.style = Paint.Style.FILL
+            canvas.restore()
         }
     }
 }

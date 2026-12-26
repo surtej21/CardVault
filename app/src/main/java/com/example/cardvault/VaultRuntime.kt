@@ -12,5 +12,5 @@ package com.example.cardvault
  */
 object VaultRuntime {
     @Volatile var session: VaultStore.Session? = null
-    @Volatile var section: String = "Overview"
+    @Volatile var section: String = "Cards"
 }

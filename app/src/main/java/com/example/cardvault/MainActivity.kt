@@ -24,6 +24,7 @@ import android.os.CancellationSignal
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.InputType
@@ -52,8 +53,6 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.text.SimpleDateFormat
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -63,24 +62,23 @@ import kotlin.math.min
 class MainActivity : Activity() {
 
     companion object {
+        private const val REQUEST_REMINDERS = 9015
         private const val REQUEST_CARD_CAMERA_PERM = 9011
         private const val REQUEST_CARD_IMAGE = 9013
         private const val REQUEST_BACKUP_IMPORT = 9014
         private const val BACKUP_MIME = "application/octet-stream"
         private const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
         private const val CLIP_TOKEN_EXTRA = "com.example.cardvault.extra.CLIP_TOKEN"
+        private var clipboardDeadline = 0L
         private const val CLIP_TOKEN_PREFIX = "aurelia-vault:"
-        private val PRIMARY_SECTIONS = listOf("Overview", "Cards", "Bank logins", "Passwords", "Custom")
+        private val PRIMARY_SECTIONS = listOf("Cards", "Passwords", "Settings")
     }
 
     private data class CardPrefill(val number: String = "", val expiry: String = "", val cvv: String = "")
     private data class SectionSpec(
-        val eyebrow: String,
         val title: String,
-        val description: String,
-        val kind: String?,
+        val kind: String,
         val icon: Int,
-        val tint: Int,
         val searchHint: String
     )
 
@@ -91,7 +89,15 @@ class MainActivity : Activity() {
      *  camera/picker detours don't log the user out. */
     private var session: VaultStore.Session?
         get() = VaultRuntime.session
-        set(value) { VaultRuntime.session = value }
+        set(value) {
+            VaultRuntime.session = value
+            mainHandler.removeCallbacks(idleLock)
+            if (value != null) {
+                syncReminders(value.entries)
+                SessionKeeper.start(SystemClock.elapsedRealtime())
+                mainHandler.postDelayed(idleLock, SessionKeeper.TIMEOUT_MS)
+            }
+        }
 
     private var recoveryToShow: String? = null
     private var recoveryContinuation: (() -> Unit)? = null
@@ -114,15 +120,34 @@ class MainActivity : Activity() {
     private val backupPrefs by lazy { getSharedPreferences("backup_transfer", MODE_PRIVATE) }
     private val backupExecutor by lazy { Executors.newSingleThreadExecutor() }
 
-    private var activeSection = "Overview"
+    private var reviewCards = false
+    private var activeSection = "Cards"
+        set(value) {
+            if (value != field) reviewCards = false
+            field = value
+        }
     private var searchQuery = ""
     private var activeDialog: Dialog? = null
-    private val expandedCards = mutableSetOf<String>()
+    private var selectedId: String? = null
+    private var searching = false
+    private var listScroll = 0
+    private var cardDeck: CardStack? = null
+    private var detailCard: InteractiveCard? = null
+    private fun selectedEntry() = selectedId?.let { id -> session?.entries?.find { it.id == id } }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val autoLockMillis = 60_000L
-    private val idleLock = Runnable {
-        if (session != null && recoveryToShow == null && importMode == null && !backupMode && activeDialog == null) lockNow()
+    private val idleLock = Runnable { enforceDeadline() }
+
+    private fun enforceDeadline() {
+        if (session == null) return
+        val left = SessionKeeper.remaining(SystemClock.elapsedRealtime())
+        mainHandler.removeCallbacks(idleLock)
+        if (left == 0L) lockNow() else mainHandler.postDelayed(idleLock, left)
     }
+
+    private fun recordInteraction() {
+        if (session != null && !SessionKeeper.interact(SystemClock.elapsedRealtime())) lockNow()
+    }
+
     private var recoveryUnlockMode = false
     private val predictiveBackCallback = OnBackInvokedCallback {
         if (!handleBackPress()) finish()
@@ -131,35 +156,34 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeSection = VaultRuntime.section
-        // If the OS killed the process during an import, restore the session
-        // from the Keystore-wrapped token instead of showing the unlock screen.
-        if (VaultRuntime.session == null && VaultStore.exists(this)) {
-            SessionKeeper.restore(this)?.let { dek ->
-                runCatching { VaultStore.Session(dek, VaultStore.entriesWithDek(this, dek)) }
-                    .onSuccess { VaultRuntime.session = it }
-                    .onFailure {
-                        dek.fill(0)
-                        SessionKeeper.clear(this)
-                    }
+        // Retire the old automatic resume token. A new process requires authentication.
+        val legacy = getSharedPreferences("resume_session", MODE_PRIVATE)
+        if (legacy.contains("ct")) {
+            runCatching {
+                java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    .deleteEntry("card_vault_resume_v1")
             }
+            legacy.edit().clear().apply()
         }
+        if (session == null) discardImportFiles()
         // If an import photo is waiting, keep the import screen up instead of
         // drawing the vault homepage for a frame before OCR resumes. The same
-        // applies when the picker/camera was open and the process was killed:
+        // applies when the picker/camera was open and the activity was recreated:
         // restore the import screen until the result arrives.
         if (session != null && importMode == null) {
             val savedMode = importPrefs.getString("mode", null)
             val savedAt = importPrefs.getLong("at", 0L)
-            if (savedMode != null && System.currentTimeMillis() - savedAt <= 15 * 60_000L) {
+            if (savedMode != null && System.currentTimeMillis() - savedAt in 0L..15 * 60_000L) {
                 importMode = if (importPrefs.getString("file", null) != null) "resume" else savedMode
             } else if (savedMode != null) {
                 clearPendingImport()
             }
         }
-        // A backup picker may have had the process killed underneath it. Keep
+        // A backup picker may outlive the activity. Keep
         // the transfer screen up until the picker result arrives.
         val backupAt = backupPrefs.getLong("at", 0L)
-        if (backupAt > 0L && System.currentTimeMillis() - backupAt <= 15 * 60_000L) {
+        if (backupAt > 0L && (session != null || !VaultStore.exists(this)) &&
+            System.currentTimeMillis() - backupAt in 0L..15 * 60_000L) {
             backupMode = true
         } else if (backupAt > 0L) {
             backupPrefs.edit().clear().apply()
@@ -180,7 +204,11 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
         window.isNavigationBarContrastEnforced = false
-        render()
+        if (session != null && SessionKeeper.remaining(SystemClock.elapsedRealtime()) == 0L) {
+            lockNow()
+        } else {
+            render()
+        }
         root.post { resumePendingImportIfAny() }
         window.insetsController?.setSystemBarsAppearance(
             0,
@@ -199,9 +227,10 @@ class MainActivity : Activity() {
         // this Activity (rotation / don't-keep-activities) — only wipe the key
         // when the user is actually exiting the app.
         if (isFinishing) {
-            SessionKeeper.clear(this)
+            clearVaultClipboardNow()
+            discardImportFiles()
             session?.dek?.fill(0)
-            VaultRuntime.session = null
+            session = null
         }
         super.onDestroy()
     }
@@ -209,15 +238,17 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         VaultRuntime.section = activeSection
-        // Refresh the resume token while an import is in flight. The picker
-        // takes the foreground here, and this is exactly when the process is
-        // most likely to be killed by the OS.
-        if (importMode != null) session?.let { SessionKeeper.save(this, it.dek) }
-        if (backupMode) session?.let { SessionKeeper.save(this, it.dek) }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        enforceDeadline()
+        if (session == null) return
+        if (requestCode == REQUEST_REMINDERS) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) enableReminders()
+            else message("Reminders are off. You can allow notifications in Android settings.")
+            return
+        }
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             if (requestCode == REQUEST_CARD_CAMERA_PERM) {
                 importMode = "camera"
@@ -254,17 +285,43 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (session != null && importMode == null && !backupMode) {
-            mainHandler.removeCallbacks(idleLock)
-            mainHandler.postDelayed(idleLock, autoLockMillis)
-        }
+        enforceDeadline()
     }
 
     override fun onUserInteraction() {
         super.onUserInteraction()
-        if (session != null && recoveryToShow == null && importMode == null && !backupMode) {
-            mainHandler.removeCallbacks(idleLock)
-            mainHandler.postDelayed(idleLock, autoLockMillis)
+        recordInteraction()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enforceDeadline()
+            clearExpiredClipboard()
+        }
+    }
+
+    private fun vaultDialog(): Dialog = object : Dialog(this@MainActivity) {
+        init {
+            if (!BuildConfig.DEBUG) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+
+        override fun onWindowFocusChanged(hasFocus: Boolean) {
+            super.onWindowFocusChanged(hasFocus)
+            if (hasFocus) {
+                enforceDeadline()
+                clearExpiredClipboard()
+            }
+        }
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) recordInteraction()
+            return !isShowing || super.dispatchTouchEvent(event)
+        }
+
+        override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+            recordInteraction()
+            return !isShowing || super.dispatchKeyEvent(event)
         }
     }
 
@@ -281,19 +338,25 @@ class MainActivity : Activity() {
         }
         if (importMode != null) {
             // Same cleanup as the on-screen Cancel: close the camera, delete the
-            // pending photo, drop the resume token and return to the vault.
+            // pending photo, return to the vault.
             cancelImport()
             return true
         }
         if (session != null && recoveryToShow == null) {
-            if (searchQuery.isNotBlank()) {
+            if (detailCard?.closeActions() == true || cardDeck?.closeActions() == true) return true
+            if (selectedId != null) {
+                closeDetails()
+                return true
+            }
+            if (searching || reviewCards || searchQuery.isNotBlank()) {
+                searching = false
+                reviewCards = false
                 searchQuery = ""
                 render()
                 return true
             }
-            if (activeSection != "Overview") {
-                activeSection = "Overview"
-                render()
+            if (activeSection != "Cards") {
+                go(if (activeSection == "Security") "Settings" else "Cards")
                 return true
             }
         }
@@ -306,59 +369,21 @@ class MainActivity : Activity() {
     // SCREEN SHELL
     // ==========================================
     private fun render(preserveScroll: Boolean = false) {
+        cardDeck = null
+        detailCard = null
         val previousScroll = if (preserveScroll && ::contentScroll.isInitialized) contentScroll.scrollY else 0
         val vaultVisible = session != null && recoveryToShow == null && importMode == null && !backupMode
 
-        val screen = FrameLayout(this).apply { background = VaultTheme.auroraBackground(this@MainActivity) }
+        val detail = if (vaultVisible) selectedEntry() else null
+        val screen = FrameLayout(this).apply { setBackgroundColor(VaultTheme.bgPrimary) }
 
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(20))
         }
 
-        val scroll = object : ScrollView(this) {
-            private var startX = 0f
-            private var startY = 0f
-            private var horizontalPageSwipe = false
-
-            override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startX = event.x
-                        startY = event.y
-                        horizontalPageSwipe = false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = event.x - startX
-                        val dy = event.y - startY
-                        if (kotlin.math.abs(dx) > dp(48) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.3f) {
-                            horizontalPageSwipe = true
-                            return true
-                        }
-                    }
-                }
-                return super.onInterceptTouchEvent(event)
-            }
-
-            override fun onTouchEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_UP && horizontalPageSwipe) {
-                    val index = PRIMARY_SECTIONS.indexOf(activeSection).coerceAtLeast(0)
-                    val dx = event.x - startX
-                    val next = (index + if (dx < 0) 1 else -1).coerceIn(0, PRIMARY_SECTIONS.lastIndex)
-                    horizontalPageSwipe = false
-                    if (next != index) {
-                        activeSection = PRIMARY_SECTIONS[next]
-                        searchQuery = ""
-                        render()
-                    }
-                    return true
-                }
-                return super.onTouchEvent(event)
-            }
-
-            override fun performClick(): Boolean = super.performClick()
-        }.apply {
-            isFillViewport = true
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             isSmoothScrollingEnabled = true
             addView(root, FrameLayout.LayoutParams(-1, -2))
         }
@@ -367,7 +392,7 @@ class MainActivity : Activity() {
         screen.addView(scroll, FrameLayout.LayoutParams(-1, -1))
 
         val topBar = if (vaultVisible) buildTopBar() else null
-        val navWrap = if (vaultVisible) buildBottomNav() else null
+        val navWrap = if (vaultVisible && detail == null) buildBottomNav() else null
         topBar?.let { screen.addView(it, FrameLayout.LayoutParams(-1, -2, Gravity.TOP)) }
         navWrap?.let { screen.addView(it, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)) }
 
@@ -375,7 +400,8 @@ class MainActivity : Activity() {
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
             if (vaultVisible) {
                 topBar?.setPadding(dp(20), bars.top + dp(8), dp(20), dp(10))
-                root.setPadding(dp(20), bars.top + dp(80), dp(20), bars.bottom + dp(120))
+                val side = maxOf(dp(23), (resources.displayMetrics.widthPixels - dp(480)) / 2)
+                root.setPadding(side, bars.top + dp(82), side, bars.bottom + dp(if (detail == null) 98 else 24))
                 navWrap?.setPadding(dp(16), 0, dp(16), bars.bottom + dp(12))
             } else {
                 root.setPadding(dp(24), bars.top + dp(24), dp(24), bars.bottom + dp(24))
@@ -396,174 +422,153 @@ class MainActivity : Activity() {
             else -> showUnlock()
         }
 
-        contentScroll.post {
-            if (previousScroll > 0) contentScroll.scrollTo(0, previousScroll)
+        scroll.post {
+            if (previousScroll > 0) scroll.scrollTo(0, previousScroll)
         }
         root.alpha = 0f
         root.translationY = dp(10).toFloat()
         root.animate().alpha(1f).translationY(0f).setDuration(220).start()
     }
 
+    private fun wordmark(size: Float) = VaultUi.text(this, "Aura", size, VaultTheme.textPrimary, 400,
+        letterSpacing = -0.05f).apply {
+        typeface = Typeface.create("serif", Typeface.ITALIC)
+        setPadding(0, 0, dp(5), 0)
+    }
+
     private fun buildTopBar(): LinearLayout {
         val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.argb(252, 8, 9, 11),
-                    Color.argb(252, 8, 9, 11),
-                    Color.argb(250, 8, 9, 11),
-                    Color.argb(244, 8, 9, 11),
-                    Color.argb(0, 8, 9, 11)
-                )
-            )
-            setPadding(dp(20), dp(8), dp(20), dp(12))
+            setBackgroundColor(VaultTheme.bgPrimary)
         }
-
-        val brand = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        brand.addView(VaultUi.vaultDoor(this, 34), LinearLayout.LayoutParams(dp(34), dp(34)))
-        val wordmark = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), 0, 0, 0)
-        }
-        wordmark.addView(VaultUi.text(this, "AURA", 15.5f, VaultTheme.textPrimary, 650, heading = true, letterSpacing = 0.14f))
-        wordmark.addView(VaultUi.text(this, "VAULT", 8f, VaultTheme.accent, 650, heading = true, letterSpacing = 0.32f).apply {
-            setPadding(0, dp(1), 0, 0)
-        })
-        brand.addView(wordmark)
-        bar.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
-
-        val add = FrameLayout(this).apply {
-            background = VaultTheme.accentButtonDrawable(this@MainActivity, 11)
-            contentDescription = "Add item"
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                chooseItemType()
+        val detail = selectedEntry()
+        if (detail != null) {
+            val back = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = true
+                background = VaultTheme.rowRipple(context)
+                addView(VaultUi.icon(context, R.drawable.ic_chevron_right, VaultTheme.textPrimary, 20).apply { rotation = 180f })
+                addView(VaultUi.text(context, if (isWallet()) "Wallet" else "Vault", 14f))
+                setOnClickListener { closeDetails() }
             }
-            VaultTheme.applySpringTouch(this)
-            addView(VaultUi.icon(this@MainActivity, R.drawable.ic_plus, VaultTheme.buttonInk, 20), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            bar.addView(back, LinearLayout.LayoutParams(dp(80), dp(48)))
+            val title = when (detail.kind) {
+                "Card" -> "Card details"
+                "Bank" -> "Account"
+                else -> "Details"
+            }
+            bar.addView(VaultUi.text(this, title, 17f, VaultTheme.textPrimary, 550, gravity = Gravity.CENTER),
+                LinearLayout.LayoutParams(0, -2, 1f))
+            bar.addView(View(this), LinearLayout.LayoutParams(dp(80), 1))
+            return bar
         }
-        bar.addView(add, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(8) })
-        bar.addView(VaultUi.iconButton(this, R.drawable.ic_settings, "Settings", 44) { openSettings() }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(8) })
-        bar.addView(VaultUi.iconButton(this, R.drawable.ic_lock, "Lock vault", 44) {
-            window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            lockNow()
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        bar.addView(wordmark(30f), LinearLayout.LayoutParams(0, -2, 1f))
+        fun action(icon: Int, label: String, onTap: () -> Unit) {
+            val button = VaultUi.iconButton(this, icon, label, 48, tint = VaultTheme.textPrimary) { onTap() }
+            button.background = VaultTheme.rowRipple(this)
+            bar.addView(button, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
+        if (activeSection in listOf("Cards", "Bank logins", "Passwords", "Custom")) {
+            action(if (searching) R.drawable.ic_close else R.drawable.ic_search, if (searching) "Close search" else "Search") {
+                searching = !searching
+                searchQuery = ""
+                render()
+            }
+        }
+        action(R.drawable.ic_lock, "Lock vault") { lockNow() }
+        action(R.drawable.ic_plus, "Add item") { chooseItemType() }
         return bar
     }
 
+    private fun isWallet() = activeSection == "Cards" || activeSection == "Bank logins"
+
     private fun buildBottomNav(): FrameLayout {
-        val wrap = FrameLayout(this).apply {
-            // Fade scrolled content under the bar instead of letting it hard-overlap the pill.
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.argb(0, 8, 9, 11),
-                    Color.argb(160, 8, 9, 11),
-                    Color.argb(246, 8, 9, 11),
-                    Color.argb(252, 8, 9, 11)
-                )
-            )
-            setPadding(dp(16), dp(10), dp(16), dp(12))
-            elevation = dp(12).toFloat()
-        }
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = VaultTheme.glassShape(this@MainActivity, 20, strong = true)
-            setPadding(dp(6), dp(5), dp(6), dp(5))
+        val wrap = FrameLayout(this).apply { setBackgroundColor(VaultTheme.bgPrimary) }
+        val bar = LinearLayout(this).apply { isBaselineAligned = false }
+        val group = when {
+            isWallet() -> "Cards"
+            activeSection == "Custom" -> "Passwords"
+            activeSection == "Security" -> "Settings"
+            else -> activeSection
         }
         PRIMARY_SECTIONS.forEach { section ->
-            val selected = activeSection == section
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                isClickable = true
+            val label = when (section) {
+                "Cards" -> "Wallet"
+                "Passwords" -> "Vault"
+                else -> "Settings"
+            }
+            val icon = when (section) {
+                "Cards" -> R.drawable.ic_wallet
+                "Passwords" -> R.drawable.ic_key
+                else -> R.drawable.ic_settings
+            }
+            val tint = if (group == section) VaultTheme.textPrimary else VaultTheme.textFaint
+            // One centered compound view keeps the glyph and baseline on the same axis.
+            val item = VaultUi.text(this, label, 11.5f, tint, 500, gravity = Gravity.CENTER).apply {
+                val glyph = VaultTheme.tint(context, icon, tint)
+                glyph?.setBounds(0, 0, dp(24), dp(24))
+                setCompoundDrawables(null, glyph, null, null)
+                compoundDrawablePadding = dp(6)
+                textAlignment = View.TEXT_ALIGNMENT_CENTER
+                background = VaultTheme.rowRipple(context)
+                isSelected = group == section
                 isFocusable = true
-                contentDescription = navLabel(section)
-                background = VaultTheme.rowRipple(this@MainActivity)
+                minimumHeight = dp(72)
+                setPadding(0, dp(9), 0, dp(9))
                 setOnClickListener {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    if (activeSection != section) {
-                        activeSection = section
-                        searchQuery = ""
-                        render()
-                    }
+                    go(section)
                 }
             }
-            item.addView(View(this).apply {
-                background = if (selected) VaultTheme.accentButtonDrawable(this@MainActivity, 99) else null
-            }, LinearLayout.LayoutParams(dp(18), dp(2)).apply {
-                bottomMargin = dp(5)
-            })
-            item.addView(VaultUi.icon(this, navIcon(section), if (selected) VaultTheme.accent else VaultTheme.textMuted, 21))
-            item.addView(VaultUi.text(
-                this, navLabel(section), 9.5f,
-                if (selected) VaultTheme.textPrimary else VaultTheme.textMuted,
-                if (selected) 650 else 500,
-                gravity = Gravity.CENTER
-            ).apply { setPadding(0, dp(3), 0, 0) })
-            bar.addView(item, LinearLayout.LayoutParams(0, dp(54), 1f))
+            bar.addView(item, LinearLayout.LayoutParams(0, -1, 1f))
         }
-        wrap.addView(bar, FrameLayout.LayoutParams(-1, dp(64)))
+        wrap.addView(bar, FrameLayout.LayoutParams(-1, -2))
+        wrap.addView(VaultUi.divider(this), FrameLayout.LayoutParams(-1, dp(1)))
         return wrap
     }
 
-    private fun navLabel(section: String) = when (section) {
-        "Overview" -> "Home"
-        "Cards" -> "Cards"
-        "Bank logins" -> "Bank"
-        "Passwords" -> "Logins"
-        else -> "Custom"
-    }
-
-    private fun navIcon(section: String) = when (section) {
-        "Overview" -> R.drawable.ic_grid
-        "Cards" -> R.drawable.ic_card
-        "Bank logins" -> R.drawable.ic_bank
-        "Passwords" -> R.drawable.ic_key
-        else -> R.drawable.ic_folder
-    }
-
-    // ==========================================
-    // AUTH SCREENS
-    // ==========================================
-    private fun authHeader(eyebrow: String, title: String, subtitle: String) {
-        val lockup = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+    private fun authHeader(title: String, subtitle: String) {
+        root.addView(wordmark(57f), LinearLayout.LayoutParams(-2, -2).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(6), 0, 0)
-        }
-        lockup.addView(VaultUi.vaultDoor(this, 132), LinearLayout.LayoutParams(dp(132), dp(132)))
-        lockup.addView(VaultUi.text(
-            this, "AURA VAULT", 10f, VaultTheme.accent, 650,
-            heading = true, letterSpacing = 0.34f, gravity = Gravity.CENTER
-        ).apply { setPadding(0, dp(16), 0, 0) })
-        lockup.addView(VaultUi.brassRule(this, 48), LinearLayout.LayoutParams(dp(48), dp(1)).apply {
-            topMargin = dp(12)
+            topMargin = dp(32)
+            bottomMargin = dp(46)
         })
-        root.addView(lockup, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(26) })
-
-        root.addView(VaultUi.text(this, eyebrow.uppercase(), 10f, VaultTheme.textFaint, 600, letterSpacing = 0.16f, gravity = Gravity.CENTER))
-        root.addView(VaultUi.gradientText(this, title, 29f, weight = 600).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(10))
-        }, LinearLayout.LayoutParams(-1, -2))
-        root.addView(VaultUi.text(this, subtitle, 13.5f, VaultTheme.textSecondary, 430, gravity = Gravity.CENTER, lineSpacing = 1.35f).apply {
-            setPadding(dp(8), 0, dp(8), dp(24))
-        }, LinearLayout.LayoutParams(-1, -2))
+        root.addView(VaultUi.text(this, title, 28f, VaultTheme.textPrimary, 500,
+            gravity = Gravity.CENTER, letterSpacing = -0.04f), LinearLayout.LayoutParams(-1, -2))
+        root.addView(VaultUi.text(this, subtitle, 14f, VaultTheme.textMuted, 400, gravity = Gravity.CENTER,
+            lineSpacing = 1.35f).apply { setPadding(dp(8), dp(10), dp(8), dp(26)) }, LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun formPanel(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = VaultTheme.glassShape(this@MainActivity, 14, strong = true)
         setPadding(dp(16), dp(16), dp(16), dp(8))
+    }
+
+    private fun revealButton(label: String, onReveal: (Boolean) -> Unit): FrameLayout {
+        var visible = false
+        fun display(button: FrameLayout, show: Boolean) {
+            visible = show
+            onReveal(show)
+            (button.getChildAt(0) as ImageView).setImageResource(
+                if (show) R.drawable.ic_eye_off else R.drawable.ic_eye)
+            button.contentDescription = if (show) "Hide $label" else "Show $label"
+        }
+        lateinit var hide: Runnable
+        val eye = VaultUi.iconButton(this, R.drawable.ic_eye, "Show $label", 48) {
+            it.removeCallbacks(hide)
+            display(it, !visible)
+            if (visible) it.postDelayed(hide, 15_000L)
+        }
+        hide = Runnable { display(eye, false) }
+        eye.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeCallbacks(hide)
+                if (visible) display(eye, false)
+            }
+        })
+        return eye
     }
 
     private fun fieldRow(
@@ -587,6 +592,7 @@ class MainActivity : Activity() {
         val edit = EditText(this).apply {
             this.hint = hint
             textSize = 15f
+            isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setTextColor(VaultTheme.textPrimary)
             setHintTextColor(VaultTheme.textFaint)
@@ -602,29 +608,24 @@ class MainActivity : Activity() {
                 setSelection(initialValue.length)
             }
         }
+        edit.imeOptions = edit.imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        edit.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (edit.hasFocus()) recordInteraction()
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
         container.addView(edit, LinearLayout.LayoutParams(0, -2, 1f))
 
         if (secret) {
-            var visible = false
-            val eye = FrameLayout(this).apply {
-                background = VaultTheme.iconButtonDrawable(this@MainActivity, 9)
-                contentDescription = "Show $label"
-                isClickable = true
-                isFocusable = true
-                addView(VaultUi.icon(this@MainActivity, R.drawable.ic_eye, VaultTheme.textMuted, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-                setOnClickListener {
-                    visible = !visible
-                    edit.inputType = if (visible) {
-                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    } else {
-                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    }
-                    edit.setSelection(edit.text.length)
-                    (getChildAt(0) as ImageView).setImageResource(if (visible) R.drawable.ic_eye_off else R.drawable.ic_eye)
-                    contentDescription = if (visible) "Hide $label" else "Show $label"
-                }
+            val eye = revealButton(label) { visible ->
+                val cursor = edit.selectionStart
+                edit.transformationMethod = if (visible) null
+                    else android.text.method.PasswordTransformationMethod.getInstance()
+                if (cursor >= 0) edit.setSelection(cursor.coerceAtMost(edit.length()))
             }
-            container.addView(eye, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(4) })
+            container.addView(eye, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(4) })
         }
 
         edit.setOnFocusChangeListener { _, hasFocus ->
@@ -663,7 +664,6 @@ class MainActivity : Activity() {
 
     private fun showSetup() {
         authHeader(
-            "Private by design",
             "Create your vault",
             "One master password protects everything. It never leaves this device."
         )
@@ -724,9 +724,8 @@ class MainActivity : Activity() {
 
     private fun showUnlock() {
         authHeader(
-            "Welcome back",
             "Unlock your vault",
-            "Your vault is encrypted on this device and nowhere else."
+            "Enter your master password to continue."
         )
 
         if (backupRestoredNotice) {
@@ -770,7 +769,6 @@ class MainActivity : Activity() {
                         backupRestoredNotice = false
                         recoveryUnlockMode = false
                         window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                        mainHandler.postDelayed(idleLock, autoLockMillis)
                         render()
                         root.post { resumePendingImportIfAny() }
                         root.post { maybeOfferFirstFingerprintPrompt() }
@@ -800,7 +798,6 @@ class MainActivity : Activity() {
 
     private fun showRecovery() {
         authHeader(
-            "Keep this safe",
             "Your recovery key",
             "Save this key outside your phone. It is the only way back in if you forget your master password."
         )
@@ -840,7 +837,6 @@ class MainActivity : Activity() {
             recoveryToShow = null
             recoveryContinuation?.invoke()
             recoveryContinuation = null
-            if (session != null) mainHandler.postDelayed(idleLock, autoLockMillis)
             render()
             if (session != null) root.post { resumePendingImportIfAny() }
             if (session != null) root.post { maybeOfferFirstFingerprintPrompt() }
@@ -855,7 +851,6 @@ class MainActivity : Activity() {
 
     private fun renderRecoveryUnlock() {
         authHeader(
-            "Recovery",
             "Reset your password",
             "Enter your recovery key and choose a new master password."
         )
@@ -909,45 +904,18 @@ class MainActivity : Activity() {
     private fun showVault() {
         val entries = session?.entries ?: return
         when (activeSection) {
-            "Overview" -> showOverview(entries)
             "Security" -> showSecurityCenter(entries)
             "Settings" -> showSettingsScreen()
             else -> showCollection(specFor(activeSection), entries)
         }
-        root.addView(footerNote(), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
     }
 
     private fun specFor(section: String): SectionSpec = when (section) {
-        "Cards" -> SectionSpec(
-            "Cards", "Payment cards", "Numbers, expiry dates and CVVs, encrypted on this device.",
-            "Card", R.drawable.ic_card, VaultTheme.accentBlue, "Search cards and numbers"
-        )
-        "Bank logins" -> SectionSpec(
-            "Bank logins", "Bank accounts", "Account numbers and net-banking details, stored locally.",
-            "Bank", R.drawable.ic_bank, VaultTheme.accent, "Search banks and accounts"
-        )
-        "Passwords" -> SectionSpec(
-            "Passwords", "Password vault", "Logins for sites and apps, protected by your master password.",
-            "Password", R.drawable.ic_key, VaultTheme.accentRose, "Search logins and usernames"
-        )
-        "Custom" -> SectionSpec(
-            "Custom", "Custom items", "Your own fields for anything else worth locking up.",
-            "Custom", R.drawable.ic_folder, VaultTheme.accentMint, "Search custom records"
-        )
-        else -> SectionSpec(
-            "Vault", "Your vault", "Everything you've saved, encrypted on this device.",
-            null, R.drawable.ic_shield, VaultTheme.accent, "Search your vault"
-        )
-    }
-
-    private fun addPageHeading(eyebrow: String, title: String, description: String) {
-        root.addView(VaultUi.text(this, eyebrow.uppercase(), 10f, VaultTheme.textFaint, 600, letterSpacing = 0.16f))
-        root.addView(VaultUi.text(this, title, 28f, VaultTheme.textPrimary, 600, heading = true, lineSpacing = 1.02f).apply {
-            setPadding(0, dp(5), 0, 0)
-        }, LinearLayout.LayoutParams(-1, -2))
-        root.addView(VaultUi.text(this, description, 13f, VaultTheme.textSecondary, 430, lineSpacing = 1.3f).apply {
-            setPadding(0, dp(7), 0, dp(18))
-        }, LinearLayout.LayoutParams(-1, -2))
+        "Bank logins" -> SectionSpec("Accounts", "Bank", R.drawable.ic_bank, "Bank or last 4 digits")
+        "Passwords" -> SectionSpec("Passwords", "Password", R.drawable.ic_key, "Login or username")
+        "Custom" -> SectionSpec("Custom items", "Custom", R.drawable.ic_folder, "Title or field name")
+        else -> SectionSpec("Cards", "Card", R.drawable.ic_card, "Name or last 4 digits")
     }
 
     private fun sectionLabel(text: String) {
@@ -956,237 +924,22 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun footerNote(): TextView = VaultUi.text(
-        this, "AURA VAULT   ·   LOCAL ONLY   ·   v0.2.3",
-        9f, VaultTheme.textFaint, 600, letterSpacing = 0.14f, gravity = Gravity.CENTER
-    ).apply { setPadding(0, dp(16), 0, dp(8)) }
-
     private fun go(section: String) {
+        selectedId = null
+        searching = false
+        searchQuery = ""
+        reviewCards = false
         activeSection = section
-        searchQuery = ""
         render()
     }
 
-    private fun openSettings() {
-        activeSection = "Settings"
-        searchQuery = ""
+    private fun openSettings() = go("Settings")
+
+    private fun closeDetails() {
+        selectedId = null
         render()
-    }
-
-    private fun showOverview(entries: MutableList<VaultStore.Entry>) {
-        val date = DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.getDefault()).format(LocalDate.now())
-        addPageHeading(date, "Your vault", "Cards, logins and passwords, stored only on this device.")
-
-        // Vault-door hero — the signature plate.
-        val hero = FrameLayout(this).apply {
-            background = VaultTheme.plateShape(this@MainActivity, 18)
-            clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(-1, dp(246))
-        }
-        addRivet(hero, Gravity.TOP or Gravity.START)
-        addRivet(hero, Gravity.TOP or Gravity.END)
-        addRivet(hero, Gravity.BOTTOM or Gravity.START)
-        addRivet(hero, Gravity.BOTTOM or Gravity.END)
-
-        val heroCopy = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(116), dp(44))
-        }
-        val kicker = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        kicker.addView(View(this).apply {
-            background = VaultTheme.brassRuleDrawable(this@MainActivity)
-        }, LinearLayout.LayoutParams(dp(18), dp(1)).apply { marginEnd = dp(8) })
-        kicker.addView(VaultUi.text(this, "AURA VAULT  ·  SEALED", 9f, VaultTheme.accent, 650, letterSpacing = 0.18f))
-        heroCopy.addView(kicker)
-        heroCopy.addView(VaultUi.text(this, "Everything important,", 22f, VaultTheme.textPrimary, 600, heading = true, lineSpacing = 1.04f).apply {
-            setPadding(0, dp(11), 0, 0)
-        })
-        heroCopy.addView(VaultUi.text(this, "kept in one place.", 22f, VaultTheme.accent, 600, heading = true, lineSpacing = 1.04f))
-        heroCopy.addView(VaultUi.text(this, "Cards and logins, encrypted on this device.", 11.5f, VaultTheme.textMuted, 430, lineSpacing = 1.3f).apply {
-            setPadding(0, dp(9), 0, 0)
-        })
-        val securityLink = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(14), 0, 0)
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Open security center"
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                go("Security")
-            }
-        }
-        securityLink.addView(VaultUi.text(this, "View security overview", 11.5f, VaultTheme.accent, 550), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        securityLink.addView(VaultUi.icon(this, R.drawable.ic_arrow_right, VaultTheme.accent, 14))
-        heroCopy.addView(securityLink)
-        hero.addView(heroCopy, FrameLayout.LayoutParams(-1, -1))
-        hero.addView(VaultUi.vaultDoor(this, 148), FrameLayout.LayoutParams(dp(148), dp(148), Gravity.END or Gravity.CENTER_VERTICAL).apply {
-            rightMargin = -dp(4)
-        })
-        val heroFoot = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        heroFoot.addView(View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(VaultTheme.accent)
-            }
-        }, LinearLayout.LayoutParams(dp(5), dp(5)).apply { marginEnd = dp(7) })
-        heroFoot.addView(VaultUi.text(this, "Vault sealed", 9.5f, VaultTheme.textSecondary, 500))
-        heroFoot.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        heroFoot.addView(VaultUi.text(this, "LOCAL ONLY", 9f, VaultTheme.textFaint, 600, letterSpacing = 0.14f))
-        hero.addView(heroFoot, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-            leftMargin = dp(20)
-            rightMargin = dp(20)
-            bottomMargin = dp(13)
-        })
-        root.addView(hero, LinearLayout.LayoutParams(-1, dp(246)).apply { bottomMargin = dp(12) })
-
-        // Ledger: one plate, four rows — not four little cards.
-        val counts = mapOf(
-            "Card" to entries.count { it.kind == "Card" },
-            "Bank" to entries.count { it.kind == "Bank" },
-            "Password" to entries.count { it.kind == "Password" },
-            "Custom" to entries.count { it.kind == "Custom" }
-        )
-        val total = entries.size
-        val ledger = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 14)
-            setPadding(0, dp(13), 0, dp(4))
-        }
-        val ledgerHead = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), 0, dp(16), dp(6))
-        }
-        ledgerHead.addView(VaultUi.text(this, "IN THE VAULT", 9.5f, VaultTheme.textFaint, 600, letterSpacing = 0.16f), LinearLayout.LayoutParams(0, -2, 1f))
-        ledgerHead.addView(VaultUi.text(this, "$total ${if (total == 1) "ITEM" else "ITEMS"}", 9.5f, VaultTheme.textMuted, 600, letterSpacing = 0.1f))
-        ledger.addView(ledgerHead)
-        ledger.addView(ledgerRow(R.drawable.ic_card, "Payment cards", counts.getValue("Card").toString()) { go("Cards") })
-        ledger.addView(insetDivider(48))
-        ledger.addView(ledgerRow(R.drawable.ic_bank, "Bank accounts", counts.getValue("Bank").toString()) { go("Bank logins") })
-        ledger.addView(insetDivider(48))
-        ledger.addView(ledgerRow(R.drawable.ic_key, "Passwords", counts.getValue("Password").toString()) { go("Passwords") })
-        ledger.addView(insetDivider(48))
-        ledger.addView(ledgerRow(R.drawable.ic_folder, "Custom items", counts.getValue("Custom").toString()) { go("Custom") })
-        root.addView(ledger, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
-
-        // Security health panel
-        val audit = SecurityAudit.audit(entries)
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 14, strong = true)
-            setPadding(dp(16), dp(16), dp(16), dp(14))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
-        }
-        val head = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val headCopy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        headCopy.addView(VaultUi.text(this, "Security health", 16.5f, VaultTheme.textPrimary, 600, heading = true))
-        headCopy.addView(VaultUi.text(this, "Encrypted on this device, last checked just now.", 11f, VaultTheme.textMuted, 430).apply {
-            setPadding(0, dp(3), 0, 0)
-        })
-        head.addView(headCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(VaultUi.iconButton(this, R.drawable.ic_arrow_up_right, "Open security center", 40) { go("Security") })
-        panel.addView(head, LinearLayout.LayoutParams(-1, -2))
-
-        val scoreRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, 0)
-        }
-        scoreRow.addView(VaultUi.scoreRing(this, audit.score, 100).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(100), dp(100)).apply { marginEnd = dp(14) }
-        })
-        val scoreCopy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val color = scoreColor(audit.score)
-        scoreCopy.addView(statusPill(audit.statusText, color))
-        scoreCopy.addView(VaultUi.text(this, "Current standing", 15.5f, VaultTheme.textPrimary, 600, heading = true).apply {
-            setPadding(0, dp(8), 0, 0)
-        })
-        scoreCopy.addView(VaultUi.text(this, if (audit.recommendations.isEmpty()) "No weak or reused passwords right now." else audit.recommendations.joinToString("  ·  "), 10.5f, VaultTheme.textMuted, 430, lineSpacing = 1.3f).apply {
-            setPadding(0, dp(4), 0, 0)
-        })
-        scoreRow.addView(scoreCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        panel.addView(scoreRow)
-
-        val mini = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(12), 0, 0)
-        }
-        mini.addView(miniStat("${audit.weakPasswordsCount}", "weak passwords"), LinearLayout.LayoutParams(0, -2, 1f))
-        mini.addView(miniStat("${audit.reusedPasswordsCount}", "reused passwords"), LinearLayout.LayoutParams(0, -2, 1f))
-        panel.addView(mini)
-        val open = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isClickable = true
-            isFocusable = true
-            setPadding(0, dp(12), 0, 0)
-            setOnClickListener { go("Security") }
-        }
-        open.addView(VaultUi.text(this, "Open security center", 11f, VaultTheme.accent, 550), LinearLayout.LayoutParams(0, -2, 1f))
-        open.addView(VaultUi.icon(this, R.drawable.ic_arrow_right, VaultTheme.accent, 15))
-        panel.addView(open)
-        root.addView(panel, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
-
-        // Quick access
-        val sectionHead = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(9))
-        }
-        val sectionCopy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        sectionCopy.addView(VaultUi.text(this, "Quick access", 18f, VaultTheme.textPrimary, 600, heading = true))
-        sectionCopy.addView(VaultUi.text(this, "Your pins, one tap away.", 11f, VaultTheme.textMuted, 430).apply {
-            setPadding(0, dp(2), 0, 0)
-        })
-        sectionHead.addView(sectionCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        sectionHead.addView(VaultUi.text(this, "View all", 11f, VaultTheme.accent, 600).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(12), 0, dp(12))
-            isClickable = true
-            isFocusable = true
-            contentDescription = "View all cards"
-            setOnClickListener { go("Cards") }
-        })
-        root.addView(sectionHead)
-
-        if (entries.isEmpty()) {
-            root.addView(emptyPrompt("Your vault is ready", "Add a card, account, or login to see it here.", R.drawable.ic_plus) {
-                chooseItemType()
-            }, LinearLayout.LayoutParams(-1, -2))
-        } else {
-            val quickPanel = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = VaultTheme.glassShape(this@MainActivity, 14)
-            }
-            entries.take(3).forEachIndexed { index, entry ->
-                if (index > 0) quickPanel.addView(insetDivider(54))
-                quickPanel.addView(quickRow(entry), LinearLayout.LayoutParams(-1, -2))
-            }
-            root.addView(quickPanel, LinearLayout.LayoutParams(-1, -2))
-        }
-    }
-
-    private fun addRivet(host: FrameLayout, gravity: Int) {
-        host.addView(View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(64, 220, 224, 230))
-            }
-        }, FrameLayout.LayoutParams(dp(3), dp(3), gravity).apply {
-            if (gravity and Gravity.TOP != 0) topMargin = dp(11) else bottomMargin = dp(11)
-            if (gravity and Gravity.START != 0) leftMargin = dp(11) else rightMargin = dp(11)
-        })
+        val list = contentScroll
+        list.post { list.scrollTo(0, listScroll) }
     }
 
     private fun insetDivider(startDp: Int): View = View(this).apply {
@@ -1195,47 +948,6 @@ class MainActivity : Activity() {
             marginStart = dp(startDp)
             marginEnd = dp(16)
         }
-    }
-
-    private fun ledgerRow(iconRes: Int, label: String, value: String, onClick: () -> Unit): LinearLayout {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), 0, dp(12), 0)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(54))
-            isClickable = true
-            isFocusable = true
-            contentDescription = "$label, $value"
-            background = VaultTheme.rowRipple(this@MainActivity)
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onClick()
-            }
-        }
-        row.addView(VaultUi.icon(this, iconRes, VaultTheme.textMuted, 17), LinearLayout.LayoutParams(dp(17), dp(17)))
-        row.addView(VaultUi.text(this, label.uppercase(), 11f, VaultTheme.textSecondary, 600, letterSpacing = 0.08f), LinearLayout.LayoutParams(0, -2, 1f).apply {
-            marginStart = dp(12)
-        })
-        row.addView(VaultUi.text(this, value, 20f, VaultTheme.accent, 500).apply {
-            typeface = VaultTheme.mono(this@MainActivity)
-        })
-        row.addView(VaultUi.icon(this, R.drawable.ic_chevron_right, VaultTheme.textFaint, 16), LinearLayout.LayoutParams(dp(16), dp(16)).apply {
-            marginStart = dp(10)
-        })
-        return row
-    }
-
-    private fun miniStat(value: String, label: String): LinearLayout {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        row.addView(VaultUi.icon(this, R.drawable.ic_check, VaultTheme.accentMint, 14), LinearLayout.LayoutParams(dp(20), dp(14)).apply {
-            marginEnd = dp(2)
-        })
-        row.addView(VaultUi.text(this, value, 13f, VaultTheme.textPrimary, 650))
-        row.addView(VaultUi.text(this, " $label", 10.5f, VaultTheme.textMuted, 430))
-        return row
     }
 
     private fun statusPill(text: String, color: Int): TextView = VaultUi.text(
@@ -1259,141 +971,129 @@ class MainActivity : Activity() {
         else -> VaultTheme.danger
     }
 
-    private fun quickRow(entry: VaultStore.Entry): LinearLayout {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(10), dp(10))
-            minimumHeight = dp(62)
-            isClickable = true
-            isFocusable = true
-            contentDescription = entry.title
-            background = VaultTheme.rowRipple(this@MainActivity)
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                openEntry(entry)
-            }
-        }
-        row.addView(VaultUi.articleMark(this, entry.title, kindTint(entry.kind), 40))
-        val copy = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, dp(6), 0)
-        }
-        copy.addView(VaultUi.text(this, entry.title.ifBlank { "Untitled" }, 14f, VaultTheme.textPrimary, 600).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        copy.addView(VaultUi.text(this, entrySubtitle(entry), 11f, VaultTheme.textMuted, 430).apply {
-            setPadding(0, dp(2), 0, 0)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        row.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
-
-        val copyValue = quickCopyValue(entry)
-        if (copyValue.isNotBlank()) {
-            row.addView(VaultUi.iconButton(this, R.drawable.ic_copy, "Copy ${entry.title}", 40) {
-                copySensitive(copyValue)
-            }, LinearLayout.LayoutParams(dp(40), dp(40)))
-        } else {
-            row.addView(VaultUi.icon(this, R.drawable.ic_chevron_right, VaultTheme.textFaint, 17))
-        }
-        return row
-    }
-
-    private fun quickCopyValue(entry: VaultStore.Entry): String = when (entry.kind) {
-        "Password" -> entry.secret
-        "Card" -> entry.cardNumber
-        "Bank" -> entry.customFields["Account number"].orEmpty().ifBlank { entry.cardNumber }
-        else -> entry.customFields.entries.firstOrNull()?.value.orEmpty()
-    }
-
-    private fun kindTint(kind: String) = when (kind) {
-        "Card" -> VaultTheme.accentBlue
-        "Bank" -> VaultTheme.accent
-        "Password" -> VaultTheme.accentRose
-        else -> VaultTheme.accentMint
-    }
-
-    private fun kindIcon(kind: String) = when (kind) {
-        "Card" -> R.drawable.ic_card
-        "Bank" -> R.drawable.ic_bank
-        "Password" -> R.drawable.ic_key
-        else -> R.drawable.ic_folder
-    }
-
     private fun entrySubtitle(entry: VaultStore.Entry): String = when (entry.kind) {
         "Card" -> {
-            val digits = entry.cardNumber.filter { it.isDigit() }
+            val digits = visibleSuffix(entry.cardNumber)
             if (digits.length >= 4) "••••  ${digits.takeLast(4)}" else "Payment card"
         }
         "Bank" -> {
             val account = entry.customFields["Account number"].orEmpty().ifBlank { entry.cardNumber }
-            val digits = account.filter { it.isDigit() }
+            val digits = visibleSuffix(account)
             if (digits.length >= 4) "Account  ••••  ${digits.takeLast(4)}" else "Bank account"
         }
         "Password" -> entry.username.ifBlank { "Saved login" }
-        else -> entry.customFields.entries.firstOrNull()?.let { (key, value) ->
-            if (isSecretLabel(key)) "$key  ••••" else "$key: $value"
-        } ?: "Custom item"
+        else -> "${entry.customFields.size} private fields"
     }
 
-    private fun isSecretLabel(label: String): Boolean {
-        val lower = label.lowercase(Locale.ROOT)
-        return lower.contains("password") || lower.contains("pin") || lower.contains("secret") || lower == "cvv"
-    }
-
-    private fun openEntry(entry: VaultStore.Entry) {
-        activeSection = when (entry.kind) {
-            "Card" -> "Cards"
-            "Bank" -> "Bank logins"
-            "Password" -> "Passwords"
-            else -> "Custom"
-        }
+    private fun openExpiryAlerts() {
+        activeSection = "Cards"
+        reviewCards = true
         searchQuery = ""
-        expandedCards.add(entry.id)
+        selectedId = null
+        searching = false
+        render()
+    }
+
+    private fun interactiveCard(entry: VaultStore.Entry, details: Boolean): InteractiveCard {
+        fun current(): Boolean {
+            enforceDeadline()
+            return session?.entries?.any { it === entry } == true
+        }
+        return InteractiveCard(this, entry, details,
+            onOpen = { if (current()) openItem(entry) },
+            onCopy = { if (current()) copyFieldValue("Card number", entry.cardNumber) },
+            onEdit = { if (current()) editEntry(entry) }
+        )
+    }
+
+    private fun openItem(entry: VaultStore.Entry) {
+        contentScroll.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        listScroll = contentScroll.scrollY
+        selectedId = entry.id
         render()
     }
 
     private fun showCollection(spec: SectionSpec, entries: MutableList<VaultStore.Entry>) {
-        addPageHeading(spec.eyebrow, spec.title, spec.description)
-
-        val kindEntries = entries.filter { spec.kind == null || it.kind == spec.kind }
-        val toolbar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(11))
-        }
-        val left = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        left.addView(View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(spec.tint)
+        val selected = selectedEntry()
+        if (selected != null) {
+            if (selected.kind == "Card") {
+                root.addView(interactiveCard(selected, true).also { detailCard = it }, LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(14)
+                })
+                root.addView(VaultUi.text(this, "Tap to flip  ·  Swipe left for actions", 12f, VaultTheme.textMuted,
+                    450, gravity = Gravity.CENTER).apply { setPadding(0, 0, 0, dp(8)) }, LinearLayout.LayoutParams(-1, -2))
+                cardAlert(selected.expiry)?.let { root.addView(statusPill(it.label, VaultTheme.warning)) }
+            } else {
+                root.addView(VaultUi.text(this, selected.title, 27f, VaultTheme.textPrimary, 550).apply {
+                    setPadding(0, dp(12), 0, dp(18))
+                })
             }
-        }, LinearLayout.LayoutParams(dp(5), dp(5)).apply { marginEnd = dp(6) })
-        left.addView(VaultUi.text(this, "${kindEntries.size} ${if (kindEntries.size == 1) "item" else "items"}  ·  encrypted locally", 10.5f, VaultTheme.textMuted, 500))
-        toolbar.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
-        toolbar.addView(VaultUi.text(this, "UPDATED JUST NOW", 9f, VaultTheme.textFaint, 600, letterSpacing = 0.12f))
-        root.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
-
+            root.addView(detailsPanel(selected, entries), LinearLayout.LayoutParams(-1, -2))
+            return
+        }
+        val wallet = isWallet()
+        root.addView(VaultUi.text(this, if (wallet) "Wallet" else "Vault", 39f,
+            VaultTheme.textPrimary, 500, letterSpacing = -0.05f).apply {
+            setPadding(0, dp(6), 0, dp(15))
+        })
+        val tabs = LinearLayout(this).apply { gravity = Gravity.BOTTOM }
+        fun tab(label: String, section: String, kind: String) {
+            val selectedTab = activeSection == section
+            val item = LinearLayout(this).apply {
+                isSelected = selectedTab
+                isFocusable = true
+                orientation = LinearLayout.VERTICAL
+                setOnClickListener { if (!selectedTab) go(section) }
+            }
+            val line = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            line.addView(VaultUi.text(this, label, 15f,
+                if (selectedTab) VaultTheme.textPrimary else VaultTheme.textMuted, 500))
+            line.addView(VaultUi.text(this, entries.count { it.kind == kind }.toString(),
+                11f, VaultTheme.textMuted, 450).apply { setPadding(dp(5), 0, 0, dp(6)) })
+            item.addView(line, LinearLayout.LayoutParams(-2, dp(46)))
+            item.addView(View(this).apply {
+                if (selectedTab) setBackgroundColor(VaultTheme.textPrimary)
+            }, LinearLayout.LayoutParams(-1, dp(2)))
+            tabs.addView(item, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(26) })
+        }
+        if (wallet) {
+            tab("Cards", "Cards", "Card")
+            tab("Accounts", "Bank logins", "Bank")
+        } else {
+            tab("Passwords", "Passwords", "Password")
+            tab("Custom", "Custom", "Custom")
+        }
+        root.addView(tabs)
+        root.addView(VaultUi.divider(this), LinearLayout.LayoutParams(-1, dp(1)).apply {
+            bottomMargin = dp(if (spec.kind == "Card") 23 else 6)
+        })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        addSearchBar(spec.searchHint) { refreshEntryList(list, entries) }
+        if (searching) addSearchBar(spec.searchHint) { refreshEntryList(list, entries) }
+        if (spec.kind == "Card") {
+            val alerts = entries.filter { it.kind == "Card" }.mapNotNull { cardAlert(it.expiry) }
+            if (alerts.isNotEmpty() || reviewCards) {
+                val counts = listOf(CardAlert.EXPIRED to "expired", CardAlert.CURRENT to "due this month",
+                    CardAlert.SOON to "expiring soon").mapNotNull { (alert, text) ->
+                    alerts.count { it == alert }.takeIf { it > 0 }?.let { "$it $text" }
+                }
+                val label = if (reviewCards) "Show all cards" else counts.joinToString("  ·  ") + "  →"
+                val color = if (CardAlert.EXPIRED in alerts) VaultTheme.danger else VaultTheme.warning
+                root.addView(VaultUi.text(this, label, 14f, color, 550).apply {
+                    isFocusable = true
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(48)
+                    setPadding(0, dp(6), 0, dp(10))
+                    setOnClickListener {
+                        reviewCards = !reviewCards
+                        searchQuery = ""
+                        searching = false
+                        render()
+                    }
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
         root.addView(list, LinearLayout.LayoutParams(-1, -2))
         refreshEntryList(list, entries)
-
-        val tip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(18), dp(2), 0)
-        }
-        tip.addView(VaultUi.icon(this, R.drawable.ic_lock, VaultTheme.textFaint, 15), LinearLayout.LayoutParams(dp(15), dp(15)).apply {
-            marginEnd = dp(8)
-        })
-        tip.addView(VaultUi.text(this, "Encrypted on this device. Nothing leaves the vault.", 10.5f, VaultTheme.textFaint, 450), LinearLayout.LayoutParams(0, -2, 1f))
-        root.addView(tip, LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun addSearchBar(hint: String, onChanged: () -> Unit) {
@@ -1406,6 +1106,9 @@ class MainActivity : Activity() {
         bar.addView(VaultUi.icon(this, R.drawable.ic_search, VaultTheme.textFaint, 18), LinearLayout.LayoutParams(dp(18), dp(18)))
         val edit = EditText(this).apply {
             this.hint = hint
+            isSaveEnabled = false
+            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setSingleLine(true)
             setTextColor(VaultTheme.textPrimary)
             setHintTextColor(VaultTheme.textFaint)
@@ -1447,36 +1150,90 @@ class MainActivity : Activity() {
         val spec = specFor(activeSection)
         val query = searchQuery.trim()
         return entries.filter { entry ->
-            (spec.kind == null || entry.kind == spec.kind) && (
-                query.isBlank() ||
-                    entry.title.contains(query, true) ||
-                    entry.username.contains(query, true) ||
-                    entry.cardNumber.contains(query, true) ||
-                    entry.notes.contains(query, true) ||
-                    entry.customFields.any { (key, value) -> key.contains(query, true) || value.contains(query, true) }
-            )
+            entry.kind == spec.kind &&
+                (!reviewCards || cardAlert(entry.expiry) != null) && entry.matchesQuery(query)
         }
     }
 
     private fun refreshEntryList(host: LinearLayout, entries: MutableList<VaultStore.Entry>) {
+        cardDeck = null
         host.removeAllViews()
         val matches = matchingEntries(entries)
         val spec = specFor(activeSection)
         if (matches.isEmpty()) {
+            val searching = searchQuery.isNotBlank()
+            val reset = searching || reviewCards
             host.addView(emptyPrompt(
-                if (searchQuery.isNotBlank()) "No matching items" else "Nothing here yet",
-                if (searchQuery.isNotBlank()) "Try another search or add something new."
-                else "Your ${spec.title.lowercase(Locale.ROOT)} will appear here, encrypted and private.",
-                spec.icon
+                when {
+                    searching -> "No matching items"
+                    reviewCards -> "No expiry alerts"
+                    else -> "Nothing here yet"
+                },
+                when {
+                    searching -> "Clear the search to see all items in this view."
+                    reviewCards -> "Cards appear here from two months before expiry."
+                    else -> "Your ${spec.title.lowercase(Locale.ROOT)} will appear here."
+                },
+                spec.icon, if (searching) "Clear search" else if (reviewCards) "All cards" else "Add new"
             ) {
-                if (searchQuery.isBlank() && spec.kind != null) addEntry(spec.kind)
+                if (reset) {
+                    if (searching) searchQuery = "" else reviewCards = false
+                    render()
+                } else addEntry(spec.kind)
             }, LinearLayout.LayoutParams(-1, -2))
             return
         }
-        matches.forEach { renderEntryCard(it, entries, host) }
+        if (searchQuery.isNotBlank()) {
+            host.addView(VaultUi.text(this, "${matches.size} ${if (matches.size == 1) "match" else "matches"}",
+                12f, VaultTheme.textSecondary, 500).apply {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                setPadding(dp(4), 0, 0, dp(8))
+            })
+        }
+        if (spec.kind == "Card") {
+            val deck = CardStack(this)
+            cardDeck = deck
+            matches.forEach { deck.addView(interactiveCard(it, false), ViewGroup.LayoutParams(-1, -2)) }
+            host.addView(deck, LinearLayout.LayoutParams(-1, -2))
+            host.addView(VaultUi.text(this, "Swipe left or hold for quick actions", 12f, VaultTheme.textMuted,
+                450, gravity = Gravity.CENTER).apply { setPadding(0, dp(18), 0, dp(8)) },
+                LinearLayout.LayoutParams(-1, -2))
+            return
+        }
+        val positions = entries.filter { it.kind == spec.kind }.mapIndexed { i, entry -> entry.id to i }.toMap()
+        matches.forEach { entry ->
+            val item = accountRow(entry, positions.getValue(entry.id))
+            item.contentDescription = "${entry.title}, ${entrySubtitle(entry)}"
+            item.isFocusable = true
+            item.setOnClickListener { openItem(entry) }
+            host.addView(item, LinearLayout.LayoutParams(-1, -2))
+            host.addView(VaultUi.divider(this), LinearLayout.LayoutParams(-1, dp(1)))
+        }
     }
 
-    private fun emptyPrompt(title: String, body: String, iconRes: Int, onAdd: () -> Unit): LinearLayout {
+    private fun accountRow(entry: VaultStore.Entry, index: Int): LinearLayout {
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = VaultTheme.rowRipple(context)
+            setPadding(0, dp(19), 0, dp(19))
+        }
+        val mark = if (entry.kind == "Bank") CardVisuals.mark(this, index)
+            else VaultUi.articleMark(this, entry.title, VaultTheme.textPrimary, 43)
+        row.addView(mark, LinearLayout.LayoutParams(dp(43), dp(43)))
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(15), 0, dp(10), 0)
+        }
+        labels.addView(VaultUi.text(this, entry.title, 16f, VaultTheme.textPrimary, 500))
+        labels.addView(VaultUi.text(this, entrySubtitle(entry), 13f, VaultTheme.textMuted, 450).apply {
+            setPadding(0, dp(6), 0, 0)
+        })
+        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(VaultUi.icon(this, R.drawable.ic_chevron_right, VaultTheme.textSecondary, 17))
+        return row
+    }
+
+    private fun emptyPrompt(title: String, body: String, iconRes: Int, actionLabel: String = "Add new", onAdd: () -> Unit): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -1498,127 +1255,19 @@ class MainActivity : Activity() {
         panel.addView(VaultUi.text(this, body, 11.5f, VaultTheme.textMuted, 430, gravity = Gravity.CENTER, lineSpacing = 1.3f).apply {
             setPadding(dp(8), dp(6), dp(8), 0)
         }, LinearLayout.LayoutParams(-1, -2))
-        val cta = VaultUi.primaryButton(this, "Add new", R.drawable.ic_plus, 48) { onAdd() }
+        val cta = VaultUi.primaryButton(this, actionLabel, if (actionLabel == "Add new") R.drawable.ic_plus else null, 48) { onAdd() }
         panel.addView(cta, LinearLayout.LayoutParams(dp(168), dp(48)).apply { topMargin = dp(16) })
         return panel
-    }
-
-    private fun renderEntryCard(entry: VaultStore.Entry, entries: MutableList<VaultStore.Entry>, host: LinearLayout) {
-        val expanded = expandedCards.contains(entry.id)
-        val toggle = { toggleExpanded(entry.id) }
-
-        if (entry.kind == "Card") {
-            val widget = CardVisuals.createCardWidget(this, entry, expanded) { toggle() }
-            host.addView(widget, LinearLayout.LayoutParams(-1, dp(178)).apply {
-                topMargin = dp(6)
-                bottomMargin = if (expanded) dp(0) else dp(10)
-            })
-            if (expanded) {
-                host.addView(detailsPanel(entry, entries), LinearLayout.LayoutParams(-1, -2).apply {
-                    topMargin = dp(8)
-                    bottomMargin = dp(10)
-                })
-            }
-            return
-        }
-
-        if (entry.kind == "Bank") {
-            val widget = CardVisuals.createBankWidget(this, entry, expanded) { toggle() }
-            host.addView(widget, LinearLayout.LayoutParams(-1, dp(152)).apply {
-                topMargin = dp(6)
-                bottomMargin = if (expanded) dp(0) else dp(10)
-            })
-            if (expanded) {
-                host.addView(detailsPanel(entry, entries), LinearLayout.LayoutParams(-1, -2).apply {
-                    topMargin = dp(8)
-                    bottomMargin = dp(10)
-                })
-            }
-            return
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(12), dp(4), dp(12))
-            minimumHeight = dp(64)
-            isClickable = true
-            isFocusable = true
-            contentDescription = "${entry.title}. Tap for details."
-            background = VaultTheme.rowRipple(this@MainActivity)
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                toggle()
-            }
-        }
-        card.addView(VaultUi.articleMark(this, entry.title, kindTint(entry.kind), 42))
-        val info = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, dp(6), 0)
-        }
-        info.addView(VaultUi.text(this, entry.title.ifBlank { "Untitled" }, 14.5f, VaultTheme.textPrimary, 600).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        val subRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(3), 0, 0)
-        }
-        subRow.addView(VaultUi.text(this, entrySubtitle(entry), 11.5f, VaultTheme.textMuted, 430).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        if (entry.kind == "Password" && entry.secret.isNotBlank()) {
-            val (label, color) = SecurityAudit.getStrengthLabel(entry.secret)
-            subRow.addView(VaultUi.text(this, label.uppercase(), 9.5f, color, 650, letterSpacing = 0.08f).apply {
-                setPadding(dp(7), dp(3), dp(7), dp(3))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(99).toFloat()
-                    setColor(Color.argb(20, Color.red(color), Color.green(color), Color.blue(color)))
-                    setStroke(dp(1), Color.argb(42, Color.red(color), Color.green(color), Color.blue(color)))
-                }
-            })
-        }
-        info.addView(subRow, LinearLayout.LayoutParams(-1, -2))
-        card.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-        card.addView(VaultUi.icon(
-            this,
-            if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
-            VaultTheme.textFaint, 18
-        ), LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(4) })
-        host.addView(card, LinearLayout.LayoutParams(-1, -2))
-        if (expanded) {
-            host.addView(detailsPanel(entry, entries), LinearLayout.LayoutParams(-1, -2).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(10)
-            })
-        }
-        host.addView(insetDivider(58))
-    }
-
-    private fun toggleExpanded(id: String) {
-        if (expandedCards.contains(id)) expandedCards.remove(id) else expandedCards.add(id)
-        render(preserveScroll = true)
     }
 
     private fun detailsPanel(entry: VaultStore.Entry, entries: MutableList<VaultStore.Entry>): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 12, strong = true)
-            setPadding(dp(14), dp(14), dp(14), dp(12))
         }
-        val head = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, 0, dp(6))
-        }
-        head.addView(VaultUi.text(this, "STORED DETAILS", 9.5f, VaultTheme.textFaint, 600, letterSpacing = 0.16f), LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(VaultUi.text(this, "LOCAL", 8.5f, VaultTheme.accent, 650, letterSpacing = 0.14f))
-        panel.addView(head)
-        val fields = copyableFields(entry)
-        fields.forEachIndexed { index, (_, title, value) ->
-            addCopyableField(panel, entry, title, value)
+        val fields = copyableFields(entry).filterNot { it.first == "name" }
+            .sortedBy { if (it.first == "cardNumber") 0 else 1 }
+        fields.forEachIndexed { index, (key, title, value) ->
+            addCopyableField(panel, key, title, value)
             if (index < fields.lastIndex) panel.addView(VaultUi.divider(this), LinearLayout.LayoutParams(-1, dp(1)).apply {
                 topMargin = dp(2)
                 bottomMargin = dp(2)
@@ -1628,38 +1277,39 @@ class MainActivity : Activity() {
         return panel
     }
 
-    private fun addCopyableField(container: LinearLayout, entry: VaultStore.Entry, title: String, value: String) {
-        val secret = isSecretLabel(title)
+    private fun addCopyableField(container: LinearLayout, key: String, title: String, value: String) {
+        val secret = key.startsWith("custom:") || key in setOf("password", "cvv", "notes", "cardNumber")
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, dp(8))
         }
         val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        textCol.addView(VaultUi.text(this, title.uppercase(), 9.5f, VaultTheme.textFaint, 600, letterSpacing = 0.12f))
-        val valueText = VaultUi.text(this, if (secret) "••••••••" else value, 13.5f, VaultTheme.textPrimary, 450, lineSpacing = 1.3f).apply {
-            if (secret) typeface = VaultTheme.mono(this@MainActivity)
+        textCol.addView(VaultUi.text(this, if (key == "cvv") "Security code" else title, 13f, VaultTheme.textMuted, 450))
+        val masked = when (key) {
+            "cardNumber" -> "•••• •••• •••• " + visibleSuffix(value).ifBlank { "••••" }
+            "cvv" -> "•••"
+            else -> "••••••••"
+        }
+        val valueText = VaultUi.text(this, if (secret) masked else value, 16f, VaultTheme.textPrimary, 500).apply {
             setPadding(0, dp(4), 0, 0)
         }
         textCol.addView(valueText)
         row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
 
         if (secret) {
-            var revealed = false
-            val eye = VaultUi.iconButton(this, R.drawable.ic_eye, "Show $title", 40) {
-                revealed = !revealed
-                valueText.text = if (revealed) value else "••••••••"
-                val image = it.getChildAt(0) as ImageView
-                image.setImageResource(if (revealed) R.drawable.ic_eye_off else R.drawable.ic_eye)
-                it.contentDescription = if (revealed) "Hide $title" else "Show $title"
+            val eye = revealButton(title) { visible ->
+                valueText.text = if (visible) value else masked
             }
-            row.addView(eye, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(6) })
+            eye.background = VaultTheme.rowRipple(this)
+            row.addView(eye, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(6) })
         }
 
         val copy = VaultUi.iconButton(this, R.drawable.ic_copy, "Copy $title", 40) {
             copyFieldValue(title, value)
         }
-        row.addView(copy, LinearLayout.LayoutParams(dp(40), dp(40)))
+        copy.background = VaultTheme.rowRipple(this)
+        row.addView(copy, LinearLayout.LayoutParams(dp(48), dp(48)))
         container.addView(row)
     }
 
@@ -1719,27 +1369,49 @@ class MainActivity : Activity() {
     // ==========================================
     // SETTINGS, SECURITY & EDITOR
     // ==========================================
-    private fun showSettingsScreen() {
-        addPageHeading("Settings", "Settings", "Tailor how the vault protects and behaves.")
-        val summary = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 14, strong = true)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+    private fun syncReminders(entries: List<VaultStore.Entry>) {
+        if (!ExpiryReviewJob.sync(this, entries)) {
+            message("Android could not schedule your next reminder. Check expiry alerts in Wallet.")
         }
-        summary.addView(VaultUi.vaultDoor(this, 46), LinearLayout.LayoutParams(dp(46), dp(46)))
-        val summaryCopy = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, dp(8), 0)
-        }
-        summaryCopy.addView(VaultUi.text(this, "Aura local vault", 14f, VaultTheme.textPrimary, 600, heading = true))
-        summaryCopy.addView(VaultUi.text(this, "AES-256-GCM  ·  no cloud  ·  no network", 10.5f, VaultTheme.textMuted, 430).apply {
-            setPadding(0, dp(3), 0, 0)
-        })
-        summary.addView(summaryCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        summary.addView(statusPill("Protected", VaultTheme.accentMint))
-        root.addView(summary, LinearLayout.LayoutParams(-1, -2))
+    }
 
+    private fun enableReminders() {
+        val entries = session?.entries ?: return
+        if (!ExpiryReviewJob.allowed(this)) {
+            confirm("Notifications blocked", "Allow notifications for Aura Vault, then turn reminders on again.", "Settings") {
+                openAppSettings()
+            }
+            return
+        }
+        if (ExpiryReviewJob.enable(this, entries)) success("Expiry reminders enabled")
+        else message("Could not schedule expiry reminders.")
+        render()
+    }
+
+    private fun changeReminders() {
+        if (ExpiryReviewJob.enabled(this)) {
+            ExpiryReviewJob.disable(this)
+            render()
+            success("Expiry reminders disabled")
+            return
+        }
+        confirm("Card expiry reminders", "Android schedules a private reminder up to two months before expiry. Unlock Aura to schedule the next review. No card details appear in notifications.", "Enable") {
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_REMINDERS)
+            } else enableReminders()
+        }
+    }
+
+    private fun showSettingsScreen() {
+        root.addView(VaultUi.text(this, "Settings", 39f, VaultTheme.textPrimary, 500, letterSpacing = -0.05f))
+        sectionLabel("Reminders")
+        val reminders = ExpiryReviewJob.enabled(this)
+        val blocked = reminders && !ExpiryReviewJob.allowed(this)
+        root.addView(settingsRow(
+            R.drawable.ic_card, VaultTheme.textPrimary, "Card expiry",
+            if (blocked) "Notifications blocked by Android" else "Private notifications for upcoming expiries",
+            if (reminders) "On" else "Off"
+        ) { changeReminders() })
         sectionLabel("Security")
         val biometricOn = VaultStore.biometricPayload(this) != null
         root.addView(settingsGroup(listOf(
@@ -1806,13 +1478,13 @@ class MainActivity : Activity() {
         root.addView(settingsGroup(listOf(
             infoRow(R.drawable.ic_image, VaultTheme.accentBlue, "Screenshots", "Screen capture and recent-app previews", if (BuildConfig.DEBUG) "Debug" else "Blocked"),
             infoRow(R.drawable.ic_globe, VaultTheme.accentMint, "Network access", "The app has no internet permission", "None"),
-            infoRow(R.drawable.ic_copy, VaultTheme.accentAmber, "Clipboard", "Sensitive values are cleared automatically", "30 sec"),
+            infoRow(R.drawable.ic_copy, VaultTheme.accentAmber, "Clipboard", "Retries when Aura regains focus", "30 sec"),
             infoRow(R.drawable.ic_lock, VaultTheme.textSecondary, "Auto-lock", "The vault locks after inactivity", "1 min")
         )), LinearLayout.LayoutParams(-1, -2))
 
         sectionLabel("About")
         root.addView(settingsGroup(listOf(
-            infoRow(R.drawable.ic_sparkles, VaultTheme.accent, "Aura Vault", "Local-only encrypted vault.", "v0.2.3"),
+            infoRow(R.drawable.ic_sparkles, VaultTheme.accent, "Aura Vault", "Local-only encrypted vault.", "v${BuildConfig.VERSION_NAME}"),
             infoRow(R.drawable.ic_info, VaultTheme.textMuted, "Prototype notice", "Review the security model before real use", "")
         )), LinearLayout.LayoutParams(-1, -2))
 
@@ -1826,7 +1498,6 @@ class MainActivity : Activity() {
     private fun settingsGroup(rows: List<View>): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 14)
         }
         rows.forEachIndexed { index, row ->
             if (index > 0) panel.addView(insetDivider(58))
@@ -1867,10 +1538,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, 0)
         })
         row.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(VaultUi.text(this, actionLabel.uppercase(), 9.5f, VaultTheme.accent, 650, letterSpacing = 0.08f).apply {
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = VaultTheme.pillDrawable(this@MainActivity, true)
-        })
+        row.addView(VaultUi.text(this, actionLabel, 13f, VaultTheme.textSecondary, 500))
         return row
     }
 
@@ -1911,7 +1579,7 @@ class MainActivity : Activity() {
                 "Share backup", "Send to Drive, WhatsApp or another app"
             ) { exportBackup(share = true) }
         )
-        VaultUi.showActionSheet(this, "Encrypted backup", "Export a copy", actions)
+        activeDialog = VaultUi.showActionSheet(this, "Encrypted backup", "Export a copy", actions)
     }
 
     private fun exportBackup(share: Boolean) {
@@ -1990,8 +1658,6 @@ class MainActivity : Activity() {
         backupWorking = false
         backupMode = true
         backupPrefs.edit().putLong("at", System.currentTimeMillis()).apply()
-        session?.let { SessionKeeper.save(this, it.dek) }
-        mainHandler.removeCallbacks(idleLock)
         render()
         launchBackupPicker()
     }
@@ -2024,13 +1690,9 @@ class MainActivity : Activity() {
         backupExecutor.execute {
             val result = runCatching { readBackupFile(uri) }
             mainHandler.post {
-                if (!backupMode) return@post
+                if (!backupMode || isDestroyed) return@post
                 backupWorking = false
                 result.onSuccess { bytes ->
-                    // Drop the old resume token before the vault file changes:
-                    // if the process dies right after the atomic write, it must
-                    // not restore a session that belongs to the previous vault.
-                    SessionKeeper.clear(this)
                     runCatching { VaultStore.importBackup(this, bytes) }
                         .onSuccess { completeBackupImport() }
                         .onFailure {
@@ -2068,13 +1730,13 @@ class MainActivity : Activity() {
 
     /** Swap the local vault for the backup, then require its original password. */
     private fun completeBackupImport() {
+        ExpiryReviewJob.disable(this)
         mainHandler.removeCallbacks(idleLock)
         clearVaultClipboardNow()
         activeDialog?.dismiss()
         activeDialog = null
-        SessionKeeper.clear(this)
         VaultStore.clearBiometric(this)
-        clearPendingImport()
+        discardImportFiles()
         importGeneration++
         importCleanupFile?.delete()
         importCleanupFile = null
@@ -2086,9 +1748,10 @@ class MainActivity : Activity() {
         recoveryUnlockMode = false
         recoveryContinuation = null
         searchQuery = ""
-        expandedCards.clear()
-        activeSection = "Overview"
-        VaultRuntime.section = "Overview"
+        selectedId = null
+        searching = false
+        activeSection = "Cards"
+        VaultRuntime.section = "Cards"
         backupMode = false
         backupWorking = false
         backupError = null
@@ -2102,9 +1765,7 @@ class MainActivity : Activity() {
         backupWorking = false
         backupError = null
         backupPrefs.edit().clear().apply()
-        SessionKeeper.clear(this)
         render()
-        rearmIdle()
     }
 
     private fun showBackupTransfer() {
@@ -2183,146 +1844,41 @@ class MainActivity : Activity() {
     }
 
     private fun showSecurityCenter(entries: MutableList<VaultStore.Entry>) {
-        addPageHeading("Security", "Security center", "How well your vault is holding up right now.")
         val audit = SecurityAudit.audit(entries)
-        val color = scoreColor(audit.score)
-
-        val hero = FrameLayout(this).apply {
-            background = VaultTheme.glassShape(this@MainActivity, 20, strong = true)
-            clipToOutline = true
+        val biometric = VaultStore.biometricPayload(this) != null
+        root.addView(VaultUi.text(this, "Security", 36f, VaultTheme.textPrimary, 500, letterSpacing = -0.05f))
+        val summary = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(20), 0, dp(16))
         }
+        summary.addView(VaultUi.scoreRing(this, audit.score, 92))
         val copy = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(130), dp(18))
+            setPadding(dp(18), 0, 0, 0)
         }
-        val kicker = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        kicker.addView(VaultUi.icon(this, R.drawable.ic_shield_check, VaultTheme.accentMint, 14), LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-            marginEnd = dp(6)
-        })
-        kicker.addView(VaultUi.text(this, "SECURITY PICTURE", 9.5f, VaultTheme.textMuted, 600, letterSpacing = 0.14f))
-        copy.addView(kicker)
-        copy.addView(VaultUi.text(this, "A strong foundation", 22f, VaultTheme.textPrimary, 600, heading = true).apply {
-            setPadding(0, dp(10), 0, 0)
-        })
-        copy.addView(VaultUi.text(this, "with room to tighten.", 22f, VaultTheme.accent, 600, heading = true, lineSpacing = 1.06f).apply {
-            setPadding(0, 0, 0, dp(9))
-        })
-        copy.addView(VaultUi.text(this, "Your vault is encrypted, on-device, and looking healthy.", 11.5f, VaultTheme.textMuted, 430, lineSpacing = 1.32f))
-        copy.addView(statusPill(audit.statusText, color), LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(13) })
-        hero.addView(copy)
-        hero.addView(VaultUi.scoreRing(this, audit.score, 122, "score"), FrameLayout.LayoutParams(dp(122), dp(122), Gravity.END or Gravity.CENTER_VERTICAL).apply {
-            rightMargin = dp(14)
-        })
-        root.addView(hero, LinearLayout.LayoutParams(-1, dp(236)).apply { bottomMargin = dp(12) })
-
-        val metrics = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 18, strong = true)
-        }
-        val metricsHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(15), dp(13), dp(15), dp(9))
-        }
-        metricsHeader.addView(
-            VaultUi.text(this, "Vault health", 16.5f, VaultTheme.textPrimary, 600, heading = true),
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-        metricsHeader.addView(VaultUi.text(this, "4 SIGNALS", 9f, VaultTheme.textFaint, 600, letterSpacing = 0.14f))
-        metrics.addView(metricsHeader, LinearLayout.LayoutParams(-1, -2))
-        metrics.addView(VaultUi.divider(this), LinearLayout.LayoutParams(-1, dp(1)).apply {
-            setMargins(dp(15), 0, dp(15), 0)
-        })
-
-        fun metricRow(first: View, second: View, dividerAbove: Boolean) {
-            if (dividerAbove) {
-                metrics.addView(VaultUi.divider(this), LinearLayout.LayoutParams(-1, dp(1)).apply {
-                    setMargins(dp(15), 0, dp(15), 0)
-                })
-            }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(first, LinearLayout.LayoutParams(0, dp(112), 1f))
-            row.addView(View(this).apply { setBackgroundColor(VaultTheme.borderFaint) }, LinearLayout.LayoutParams(dp(1), -1).apply {
-                setMargins(0, dp(14), 0, dp(14))
-            })
-            row.addView(second, LinearLayout.LayoutParams(0, dp(112), 1f))
-            metrics.addView(row, LinearLayout.LayoutParams(-1, dp(112)))
-        }
-        val biometricOn = VaultStore.biometricPayload(this) != null
-        val weakCell = VaultUi.statTile(this, R.drawable.ic_key, if (audit.weakPasswordsCount == 0) VaultTheme.accentMint else VaultTheme.warning, "Weak passwords", audit.weakPasswordsCount.toString(), if (audit.weakPasswordsCount == 0) "Everything is strong" else "Review these soon") {}
-        val reusedCell = VaultUi.statTile(this, R.drawable.ic_copy, if (audit.reusedPasswordsCount == 0) VaultTheme.accentBlue else VaultTheme.warning, "Reused passwords", audit.reusedPasswordsCount.toString(), if (audit.reusedPasswordsCount == 0) "Every password is unique" else "Use unique credentials") {}
-        val expiringCell = VaultUi.statTile(this, R.drawable.ic_card, if (audit.expiringCardsCount == 0) VaultTheme.accent else VaultTheme.warning, "Expiring cards", audit.expiringCardsCount.toString(), if (audit.expiringCardsCount == 0) "No cards need attention" else "Check your cards") {}
-        val biometricCell = VaultUi.statTile(this, R.drawable.ic_fingerprint, VaultTheme.accentRose, "Biometric unlock", if (biometricOn) "ON" else "OFF", if (biometricOn) "Last used today" else "Master password only") { openSettings() }
-        metricRow(weakCell, reusedCell, dividerAbove = false)
-        metricRow(expiringCell, biometricCell, dividerAbove = true)
-        root.addView(metrics, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-
-        val recommendations = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 18, strong = true)
-            setPadding(dp(15), dp(14), dp(15), dp(14))
-        }
-        recommendations.addView(VaultUi.text(this, "Recommendations", 16.5f, VaultTheme.textPrimary, 600, heading = true))
-        recommendations.addView(VaultUi.text(this, "Fix these when you have a moment.", 11f, VaultTheme.textMuted, 430).apply {
-            setPadding(0, dp(3), 0, dp(10))
-        })
-        if (audit.recommendations.isEmpty()) {
-            val clear = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(5), 0, dp(3))
-            }
-            clear.addView(VaultUi.tintedBadge(this, R.drawable.ic_check, VaultTheme.accentMint, 32))
-            clear.addView(VaultUi.text(this, "Nothing needs attention right now.", 11.5f, VaultTheme.textSecondary, 450).apply {
-                setPadding(dp(9), 0, 0, 0)
-            })
-            recommendations.addView(clear)
-        } else {
-            audit.recommendations.forEach { rec ->
-                val line = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(6), 0, dp(6))
-                }
-                line.addView(VaultUi.tintedBadge(this, R.drawable.ic_info, VaultTheme.warning, 30))
-                line.addView(VaultUi.text(this, rec.replaceFirstChar { it.uppercase() }, 11.5f, VaultTheme.textSecondary, 450).apply {
-                    setPadding(dp(9), 0, 0, 0)
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                line.addView(VaultUi.icon(this, R.drawable.ic_chevron_right, VaultTheme.textFaint, 15))
-                recommendations.addView(line)
-            }
-        }
-        root.addView(recommendations, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-
-        val protection = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = VaultTheme.glassShape(this@MainActivity, 18)
-            setPadding(dp(15), dp(14), dp(15), dp(8))
-        }
-        protection.addView(VaultUi.text(this, "Local protection", 16.5f, VaultTheme.textPrimary, 600, heading = true).apply {
-            setPadding(0, 0, 0, dp(7))
-        })
-        listOf(
-            "AES-256-GCM vault encryption" to R.drawable.ic_lock,
-            "Hardware-backed biometric key" to R.drawable.ic_fingerprint,
-            "Screen capture blocked" to R.drawable.ic_image,
-            "Zero network access" to R.drawable.ic_globe,
-            "Sensitive clipboard clears in 30 seconds" to R.drawable.ic_copy
-        ).forEach { (label, icon) ->
-            val line = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(6), 0, dp(6))
-            }
-            line.addView(VaultUi.icon(this, R.drawable.ic_check, VaultTheme.accentMint, 13), LinearLayout.LayoutParams(dp(20), dp(13)))
-            line.addView(VaultUi.icon(this, icon, VaultTheme.textFaint, 14), LinearLayout.LayoutParams(dp(22), dp(14)))
-            line.addView(VaultUi.text(this, label, 11.5f, VaultTheme.textSecondary, 450))
-            protection.addView(line)
-        }
-        root.addView(protection, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        copy.addView(VaultUi.text(this, audit.statusText, 20f, scoreColor(audit.score), 550))
+        copy.addView(VaultUi.text(this, "Based on saved passwords and card expiry dates.",
+            13f, VaultTheme.textMuted, 430, lineSpacing = 1.3f).apply { setPadding(0, dp(6), 0, 0) })
+        summary.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(summary)
+        sectionLabel("Review")
+        root.addView(settingsGroup(listOf(
+            settingsRow(R.drawable.ic_key, VaultTheme.textPrimary, "Weak passwords",
+                "Use a longer password for each login", audit.weakPasswordsCount.toString()) { go("Passwords") },
+            settingsRow(R.drawable.ic_copy, VaultTheme.textPrimary, "Reused passwords",
+                "Use a different password for each login", audit.reusedPasswordsCount.toString()) { go("Passwords") },
+            settingsRow(R.drawable.ic_card, VaultTheme.textPrimary, "Expiry alerts",
+                "Expired or due within two months", audit.expiringCardsCount.toString()) { openExpiryAlerts() },
+            settingsRow(R.drawable.ic_fingerprint, VaultTheme.textPrimary, "Biometric unlock",
+                "Manage in Settings", if (biometric) "On" else "Off") { openSettings() }
+        )), LinearLayout.LayoutParams(-1, -2))
+        sectionLabel("On this device")
+        root.addView(settingsGroup(listOf(
+            infoRow(R.drawable.ic_lock, VaultTheme.textPrimary, "Encryption", "Stored locally", "AES-256-GCM"),
+            infoRow(R.drawable.ic_globe, VaultTheme.textPrimary, "Internet permission", "Offline vault", "None"),
+            infoRow(R.drawable.ic_image, VaultTheme.textPrimary, "Screenshots", "Screen capture",
+                if (BuildConfig.DEBUG) "Allowed in debug" else "Blocked")
+        )), LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun chooseItemType() {
@@ -2334,7 +1890,7 @@ class MainActivity : Activity() {
             VaultUi.SheetAction(R.drawable.ic_key, VaultTheme.accentRose, "Password", "Save a secure login") { addEntry("Password") },
             VaultUi.SheetAction(R.drawable.ic_folder, VaultTheme.textSecondary, "Custom item", "Build a record with your own fields") { addEntry("Custom") }
         )
-        VaultUi.showActionSheet(this, "Add to vault", "What would you like to keep?", actions)
+        activeDialog = VaultUi.showActionSheet(this, "Add to vault", "What would you like to keep?", actions)
     }
 
     private fun addEntry(kind: String, prefill: CardPrefill? = null, editing: VaultStore.Entry? = null) {
@@ -2389,7 +1945,24 @@ class MainActivity : Activity() {
             formContent.addView(generate, LinearLayout.LayoutParams(-1, dp(46)).apply { bottomMargin = dp(12) })
         }
 
-        val number = if (kind == "Card") field("Card number", "0000 0000 0000 0000", initialValue = prefill?.number ?: editing?.cardNumber.orEmpty()) else null
+        val number = if (kind == "Card") field("Card number", "0000 0000 0000 0000", secret = true, initialValue = prefill?.number ?: editing?.cardNumber.orEmpty()) else null
+        if (number != null) {
+            val hint = VaultUi.text(this, "", 12f, VaultTheme.textMuted, 500)
+            hint.setPadding(dp(2), 0, 0, dp(14))
+            formContent.addView(hint)
+            fun updateNetwork(input: CharSequence?) {
+                val brand = CardVisuals.detectBrand(input?.toString().orEmpty())
+                hint.text = if (brand == CardVisuals.CardBrand.VAULT) "Network not identified"
+                    else "Estimated network  ·  ${brand.displayName}"
+                hint.visibility = if (input.isNullOrBlank()) View.GONE else View.VISIBLE
+            }
+            updateNetwork(number.text)
+            number.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = updateNetwork(s)
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
         val expiry = if (kind == "Card") field("Expiry", "MM/YY", initialValue = prefill?.expiry ?: editing?.expiry.orEmpty()) else null
         val cvv = if (kind == "Card") field("CVV", "3 or 4 digits", true, prefill?.cvv ?: editing?.cvv.orEmpty()) else null
 
@@ -2406,7 +1979,7 @@ class MainActivity : Activity() {
             )
             val keys = (hints.keys.toList() + editing?.customFields?.keys.orEmpty()).distinct()
             keys.forEach { key ->
-                custom[key] = field(key, hints[key].orEmpty(), isSecretLabel(key), editing?.customFields?.get(key).orEmpty())
+                custom[key] = field(key, hints[key].orEmpty(), true, editing?.customFields?.get(key).orEmpty())
             }
         }
 
@@ -2414,7 +1987,7 @@ class MainActivity : Activity() {
             val keysInput = field("Field names", "Comma-separated, e.g. Policy, Renewal", initialValue = editing?.customFields?.keys?.joinToString(", ").orEmpty())
             fun addCustomField(key: String) {
                 if (custom.containsKey(key)) return
-                custom[key] = field(key, "", isSecretLabel(key), editing?.customFields?.get(key).orEmpty())
+                custom[key] = field(key, "", true, editing?.customFields?.get(key).orEmpty())
             }
             val create = VaultUi.secondaryButton(this, "Add fields", R.drawable.ic_plus, 46) {
                 val names = keysInput.text.toString().split(",").map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -2428,7 +2001,7 @@ class MainActivity : Activity() {
             editing?.customFields?.keys?.forEach(::addCustomField)
         }
 
-        val notes = field("Notes", "Optional private note", initialValue = editing?.notes.orEmpty())
+        val notes = field("Notes", "Optional private note", secret = true, initialValue = editing?.notes.orEmpty())
 
         val dialogTitle = editing?.let { "Edit ${it.title}" } ?: when (kind) {
             "Bank" -> "Add bank account"
@@ -2443,6 +2016,11 @@ class MainActivity : Activity() {
             if (current == null) {
                 lockNow()
                 message("Vault locked. Unlock to save this item.")
+                return@showPanelDialog false
+            }
+            if (expiry != null && expiry.text.isNotBlank() && expiryMonth(expiry.text.toString()) == null) {
+                expiry.error = "Use a valid month and year, such as 09/29"
+                expiry.requestFocus()
                 return@showPanelDialog false
             }
             val missing = title.text.isBlank() ||
@@ -2466,14 +2044,19 @@ class MainActivity : Activity() {
                     notes = notes.text.toString(),
                     customFields = custom.mapValues { it.value.text.toString() }.filterValues { it.isNotBlank() }
                 )
+                val updated = current.entries.toMutableList()
                 if (editing == null) {
-                    current.entries.add(entry)
+                    updated.add(entry)
                 } else {
-                    val index = current.entries.indexOfFirst { it.id == editing.id }
-                    if (index >= 0) current.entries[index] = entry
+                    val index = updated.indexOfFirst { it.id == editing.id }
+                    if (index < 0) {
+                        message("This item is no longer available.")
+                        return@showPanelDialog false
+                    }
+                    updated[index] = entry
                 }
-                persistAndRender(if (editing == null) "Item saved" else "Changes saved")
-                true
+                persistAndRender(updated, if (editing == null) "Item saved" else "Changes saved",
+                    if (editing == null) kind else null)
             }
         })
     }
@@ -2485,7 +2068,7 @@ class MainActivity : Activity() {
         submitLabel: String,
         onSubmit: () -> Boolean
     ): Dialog {
-        val dialog = Dialog(this)
+        val dialog = vaultDialog()
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2574,14 +2157,7 @@ class MainActivity : Activity() {
                 importCleanupFile = null
                 clearPendingImport()
                 importMode = null
-                SessionKeeper.clear(this)
                 render()
-            }
-            // Re-arm the idle timer when a panel closes, so auto-lock stays armed
-            // even if the pending idleLock fired (and no-op'd) while the dialog was open.
-            if (session != null && recoveryToShow == null) {
-                mainHandler.removeCallbacks(idleLock)
-                mainHandler.postDelayed(idleLock, autoLockMillis)
             }
         }
         activeDialog = dialog
@@ -2661,7 +2237,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirm(title: String, message: String, positive: String, danger: Boolean = false, onConfirm: () -> Unit) {
-        val dialog = Dialog(this)
+        val dialog = vaultDialog()
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2741,9 +2317,9 @@ class MainActivity : Activity() {
     private fun deleteEntry(entry: VaultStore.Entry, entries: MutableList<VaultStore.Entry>) {
         confirm("Delete ${entry.title}?", "This item will be permanently removed from your vault. This cannot be undone.", "Delete", danger = true) {
             window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            entries.removeAll { it.id == entry.id }
-            expandedCards.remove(entry.id)
-            persistAndRender("Item deleted")
+            if (persistAndRender(entries.filterNot { it.id == entry.id }, "Item deleted")) {
+                selectedId = null
+            }
         }
     }
 
@@ -2762,7 +2338,7 @@ class MainActivity : Activity() {
         // A purpose-built sheet: the two actions are full-width plates with a
         // real gap between them. The system AlertDialog packed the buttons into
         // one row and its accent highlight bled into the button edges.
-        val dialog = Dialog(this)
+        val dialog = vaultDialog()
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2887,8 +2463,6 @@ class MainActivity : Activity() {
                             window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                             session = VaultStore.Session(dek, VaultStore.entriesWithDek(this@MainActivity, dek))
                             recoveryUnlockMode = false
-                            mainHandler.removeCallbacks(idleLock)
-                            mainHandler.postDelayed(idleLock, autoLockMillis)
                             render()
                             root.post { resumePendingImportIfAny() }
                         }
@@ -2906,8 +2480,6 @@ class MainActivity : Activity() {
         // gallery all appear here. No media permission is needed, and the
         // vault no longer draws its own incomplete grid.
         importMode = "picker"
-        mainHandler.removeCallbacks(idleLock)
-        session?.let { SessionKeeper.save(this, it.dek) }
         importPrefs.edit().putString("mode", "picker").putLong("at", System.currentTimeMillis()).apply()
         render()
         val picker = if (Build.VERSION.SDK_INT >= 33) {
@@ -2929,8 +2501,6 @@ class MainActivity : Activity() {
     private fun captureCardImage() {
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             importMode = "camera"
-            mainHandler.removeCallbacks(idleLock)
-            session?.let { SessionKeeper.save(this, it.dek) }
             importPrefs.edit().putString("mode", "camera").putLong("at", System.currentTimeMillis()).apply()
             render()
         } else {
@@ -2941,6 +2511,9 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        enforceDeadline()
+        if (requestCode == REQUEST_BACKUP_IMPORT && !backupMode) return
+        if (requestCode == REQUEST_CARD_IMAGE && (session == null || importMode != "picker")) return
         if (requestCode == REQUEST_BACKUP_IMPORT) {
             handleBackupImportResult(resultCode, data)
             return
@@ -2952,6 +2525,7 @@ class MainActivity : Activity() {
             return
         }
         message("Reading card text on this device…")
+        val generation = importGeneration
         galleryExecutor.execute {
             val importFile = newImportFile()
             var copied = false
@@ -2962,6 +2536,10 @@ class MainActivity : Activity() {
                 }
             } catch (_: Exception) { }
             mainHandler.post {
+                if (generation != importGeneration || isDestroyed || session == null) {
+                    importFile.delete()
+                    return@post
+                }
                 if (!copied) {
                     importFile.delete()
                     cancelImport()
@@ -3044,7 +2622,7 @@ class MainActivity : Activity() {
             }
             column.addView(progress, LinearLayout.LayoutParams(dp(30), dp(30)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         } else {
-            // If the OS killed the process and dropped the picker, this screen
+            // If the OS recreated the activity and dropped the picker, this screen
             // is what the user returns to. Give them a way to reopen the picker
             // instead of leaving only a Cancel button.
             column.addView(VaultUi.primaryButton(this, "Choose photo", R.drawable.ic_image, 52) {
@@ -3109,14 +2687,23 @@ class MainActivity : Activity() {
 
         panel.addView(column, FrameLayout.LayoutParams(-1, -1))
 
+        val generation = importGeneration
         val engine = CardCamera(
             this, lens, captureFile,
-            onCaptured = { file ->
+            onCaptured = captured@{ file ->
+                if (generation != importGeneration || isDestroyed || session == null) {
+                    file.delete()
+                    return@captured
+                }
                 cameraEngine = null
                 savePendingImport(file)
                 readCardImage(Uri.fromFile(file), file)
             },
-            onFailure = { reason ->
+            onFailure = failure@{ reason ->
+                if (generation != importGeneration || isDestroyed || session == null) {
+                    captureFile.delete()
+                    return@failure
+                }
                 cameraEngine = null
                 captureFile.delete()
                 cancelImport()
@@ -3137,11 +2724,18 @@ class MainActivity : Activity() {
             .apply()
     }
 
+    private fun discardImportFiles() {
+        clearPendingImport()
+        // Include temporary captures orphaned by an interrupted import.
+        cacheDir.listFiles()?.filter { it.name.startsWith("card-import-") && it.extension == "jpg" }
+            ?.forEach { it.delete() }
+    }
+
     private fun clearPendingImport() {
         importPrefs.edit().clear().apply()
     }
 
-    /** Re-run OCR after a process kill, using the photo saved during import. */
+    /** Re-run OCR after activity recreation during an unlocked import. */
     private fun resumePendingImportIfAny() {
         if (session == null) return
         val path = importPrefs.getString("file", null) ?: return
@@ -3167,17 +2761,7 @@ class MainActivity : Activity() {
         pendingReturnToVault = false
         importMode = null
         clearPendingImport()
-        SessionKeeper.clear(this)
         if (session != null) render()
-        rearmIdle()
-    }
-
-    /** Import screens are gone — restore the normal idle auto-lock countdown. */
-    private fun rearmIdle() {
-        if (session != null && recoveryToShow == null) {
-            mainHandler.removeCallbacks(idleLock)
-            mainHandler.postDelayed(idleLock, autoLockMillis)
-        }
     }
 
     private fun readCardImage(uri: Uri, cleanupFile: File? = null) {
@@ -3193,13 +2777,12 @@ class MainActivity : Activity() {
                 clearPendingImport()
                 importMode = null
                 render()
-                rearmIdle()
                 message("Could not open that image.")
                 return
             }
         task.addOnSuccessListener { result ->
             recognizer.close()
-            if (generation != importGeneration) return@addOnSuccessListener
+            if (generation != importGeneration || isDestroyed || session == null) return@addOnSuccessListener
             // Keep the import screen visible behind the form. The vault
             // homepage is only drawn after the form is dismissed, so the user
             // never sees the app jump back to the home page mid-import.
@@ -3214,7 +2797,7 @@ class MainActivity : Activity() {
             }
         }.addOnFailureListener {
             recognizer.close()
-            if (generation != importGeneration) return@addOnFailureListener
+            if (generation != importGeneration || isDestroyed || session == null) return@addOnFailureListener
             pendingReturnToVault = true
             message("Could not read the image. You can enter the card details manually.")
             addEntry("Card")
@@ -3258,7 +2841,6 @@ class MainActivity : Activity() {
             message("There is nothing to copy.")
             return
         }
-        pendingClipboardClear?.let(mainHandler::removeCallbacks)
         val appContext = applicationContext
         val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val token = CLIP_TOKEN_PREFIX + UUID.randomUUID().toString()
@@ -3267,41 +2849,68 @@ class MainActivity : Activity() {
             putBoolean("android.content.extra.IS_SENSITIVE", true)
             putString(CLIP_TOKEN_EXTRA, token)
         }
-        clipboard.setPrimaryClip(clip)
+        try {
+            clipboard.setPrimaryClip(clip)
+        } catch (_: SecurityException) {
+            message("Clipboard access was denied.")
+            return
+        }
+        pendingClipboardClear?.let(mainHandler::removeCallbacks)
+        clipboardDeadline = SystemClock.elapsedRealtime() + 30_000
         // Only the application context and a unique token are retained. The task is
         // safe to run after this Activity is destroyed, and it never clears a clip
         // that the user has replaced in the meantime.
         val clearTask = Runnable {
-            val currentToken = clipboard.primaryClip?.description?.extras?.getString(CLIP_TOKEN_EXTRA)
-            if (currentToken == token) clipboard.clearPrimaryClip()
+            runCatching {
+                val currentToken = clipboard.primaryClipDescription?.extras?.getString(CLIP_TOKEN_EXTRA)
+                if (currentToken == token) clipboard.clearPrimaryClip()
+            }
         }
         pendingClipboardClear = clearTask
         mainHandler.postDelayed(clearTask, 30_000)
         window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        success("Copied securely · clears in 30s")
+        success("Copied · clear scheduled in 30s")
+    }
+
+    // Android may deny clipboard reads in the background. Retry on focus,
+    // including after a cold start, without reading the actual clip contents.
+    private fun clearExpiredClipboard() {
+        if (SystemClock.elapsedRealtime() >= clipboardDeadline) clearVaultClipboardNow()
     }
 
     private fun clearVaultClipboardNow() {
+        clipboardDeadline = 0L
         pendingClipboardClear?.let(mainHandler::removeCallbacks)
         pendingClipboardClear = null
         val clipboard = applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val currentToken = clipboard.primaryClip?.description?.extras?.getString(CLIP_TOKEN_EXTRA)
-        if (currentToken?.startsWith(CLIP_TOKEN_PREFIX) == true) clipboard.clearPrimaryClip()
+        runCatching {
+            val currentToken = clipboard.primaryClipDescription?.extras?.getString(CLIP_TOKEN_EXTRA)
+            if (currentToken?.startsWith(CLIP_TOKEN_PREFIX) == true) clipboard.clearPrimaryClip()
+        }
     }
 
-    private fun persistAndRender(successMessage: String? = null) {
-        val current = session
-        if (current == null) {
-            lockNow()
-            message("Vault is locked. Unlock to save changes.")
-            return
+    private fun persistAndRender(updated: List<VaultStore.Entry>, successMessage: String, addedKind: String? = null): Boolean {
+        val current = session ?: return false
+        try {
+            current.commitEntries(updated) { VaultStore.save(this, it, current.dek) }
+        } catch (e: Exception) {
+            message("Could not save the vault. Check available storage and try again.")
+            return false
         }
-        runCatching { VaultStore.save(this, current.entries, current.dek) }
-            .onSuccess {
-                render()
-                successMessage?.let(::success)
-            }
-            .onFailure { message("Could not save the encrypted vault: ${it.message}") }
+        syncReminders(updated)
+        if (addedKind != null) {
+            go(when (addedKind) {
+                "Card" -> "Cards"
+                "Bank" -> "Bank logins"
+                "Password" -> "Passwords"
+                else -> "Custom"
+            })
+        } else {
+            if (selectedEntry() == null) selectedId = null
+            render()
+        }
+        success(successMessage)
+        return true
     }
 
     // ==========================================
@@ -3313,12 +2922,18 @@ class MainActivity : Activity() {
     }
 
     private fun lockNow() {
+        cameraEngine?.close()
+        cameraEngine = null
+        recoveryToShow = null
+        backupMode = false
+        backupWorking = false
+        backupError = null
+        backupPrefs.edit().clear().apply()
         mainHandler.removeCallbacks(idleLock)
         clearVaultClipboardNow()
         activeDialog?.dismiss()
         activeDialog = null
-        SessionKeeper.clear(this)
-        clearPendingImport()
+        discardImportFiles()
         importGeneration++
         importCleanupFile?.delete()
         importCleanupFile = null
@@ -3329,8 +2944,9 @@ class MainActivity : Activity() {
         recoveryUnlockMode = false
         recoveryContinuation = null
         searchQuery = ""
-        expandedCards.clear()
-        activeSection = "Overview"
+        selectedId = null
+        searching = false
+        activeSection = "Cards"
         render()
     }
 

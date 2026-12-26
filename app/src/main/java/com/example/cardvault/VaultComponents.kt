@@ -313,8 +313,10 @@ object VaultUi {
         layoutParams = LinearLayout.LayoutParams(VaultTheme.dp(context, sizeDp), VaultTheme.dp(context, sizeDp))
     }
 
-    /** The signature element: a real vault door, drawn locally. */
-    fun vaultDoor(context: Context, sizeDp: Int = 150): View = VaultDoorView(context).apply {
+    /** Scalable mark shared by the header and authentication screens. */
+    fun vaultDoor(context: Context, sizeDp: Int = 150): View = ImageView(context).apply {
+        setImageResource(R.drawable.aura_mark)
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         layoutParams = LinearLayout.LayoutParams(VaultTheme.dp(context, sizeDp), VaultTheme.dp(context, sizeDp))
     }
 
@@ -336,6 +338,7 @@ object VaultUi {
         actions: List<SheetAction>
     ): Dialog {
         val dialog = Dialog(context)
+        if (!BuildConfig.DEBUG) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -509,152 +512,4 @@ object VaultUi {
         }
     }
 
-    /**
-     * The vault door: brushed steel plate, concentric rings, eight bolts, and
-     * a brass wheel. Drawn entirely on-device — no assets, no network.
-     */
-    private class VaultDoorView(context: Context) : View(context) {
-        private val dp = { n: Int -> VaultTheme.dp(context, n) }
-        private val facePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(2).toFloat()
-            color = Color.argb(120, 120, 126, 138)
-        }
-        private val innerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(1).toFloat()
-            color = Color.argb(46, 255, 255, 255)
-        }
-        private val brushPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1f
-            color = Color.argb(8, 255, 255, 255)
-        }
-        private val boltPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(58, 62, 70)
-        }
-        private val boltEdgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(1).toFloat()
-            color = Color.argb(120, 8, 9, 11)
-        }
-        private val brassPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val brassRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(4).toFloat()
-            strokeCap = Paint.Cap.ROUND
-            color = VaultTheme.accent
-        }
-        private val hubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = VaultTheme.accent
-        }
-        private val hubEdgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(1).toFloat()
-            color = Color.argb(150, 30, 23, 12)
-        }
-        private val darkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(12, 13, 16)
-        }
-        private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = VaultTheme.dp(context, 1.5f).toFloat()
-            strokeCap = Paint.Cap.ROUND
-            color = Color.argb(30, 255, 255, 255)
-        }
-        private val seamPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = VaultTheme.dp(context, 1.5f).toFloat()
-            strokeCap = Paint.Cap.ROUND
-            color = Color.argb(64, 201, 168, 107)
-        }
-        private val clipPath = Path()
-        private val rect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            val cx = width / 2f
-            val cy = height / 2f
-            val radius = min(width, height) / 2f - dp(2)
-
-            // The door sits in a shallow recess.
-            facePaint.color = Color.argb(110, 0, 0, 0)
-            canvas.drawCircle(cx, cy + dp(2), radius, facePaint)
-
-            facePaint.shader = RadialGradient(
-                cx - radius * 0.28f, cy - radius * 0.32f, radius * 1.45f,
-                intArrayOf(Color.rgb(46, 50, 58), Color.rgb(24, 26, 31), Color.rgb(10, 11, 14)),
-                floatArrayOf(0f, 0.58f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, radius, facePaint)
-            facePaint.shader = null
-
-            canvas.drawCircle(cx, cy, radius, rimPaint)
-            canvas.drawCircle(cx, cy, radius - dp(7), innerRingPaint)
-            canvas.drawCircle(cx, cy, radius * 0.74f, innerRingPaint)
-            canvas.drawCircle(cx, cy, radius * 0.56f, innerRingPaint)
-
-            // Brushed steel: radial hairlines, clipped to the door.
-            clipPath.reset()
-            clipPath.addCircle(cx, cy, radius, Path.Direction.CW)
-            canvas.save()
-            canvas.clipPath(clipPath)
-            for (i in 0 until 48) {
-                val angle = Math.toRadians((i * 7.5).toDouble())
-                val c = cos(angle).toFloat()
-                val s = sin(angle).toFloat()
-                canvas.drawLine(
-                    cx + c * radius * 0.2f, cy + s * radius * 0.2f,
-                    cx + c * radius, cy + s * radius,
-                    brushPaint
-                )
-            }
-            canvas.restore()
-
-            // Eight bolts around the rim.
-            val boltR = radius * 0.9f
-            val boltSize = radius * 0.045f
-            for (i in 0 until 8) {
-                val angle = Math.toRadians((i * 45 + 22.5).toDouble())
-                val bx = cx + cos(angle).toFloat() * boltR
-                val by = cy + sin(angle).toFloat() * boltR
-                canvas.drawCircle(bx, by, boltSize, boltPaint)
-                canvas.drawCircle(bx, by, boltSize, boltEdgePaint)
-            }
-
-            // Brass wheel: ring, four spokes, hub.
-            val wheelR = radius * 0.36f
-            canvas.drawCircle(cx, cy, wheelR, brassRingPaint)
-            for (i in 0 until 4) {
-                val angle = Math.toRadians((i * 90 + 45).toDouble())
-                canvas.drawLine(
-                    cx, cy,
-                    cx + cos(angle).toFloat() * wheelR,
-                    cy + sin(angle).toFloat() * wheelR,
-                    brassRingPaint
-                )
-            }
-            brassPaint.shader = LinearGradient(
-                cx - wheelR, cy - wheelR, cx + wheelR, cy + wheelR,
-                intArrayOf(VaultTheme.accentBright, VaultTheme.accent, VaultTheme.accentDeep),
-                null, Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, radius * 0.115f, brassPaint)
-            canvas.drawCircle(cx, cy, radius * 0.115f, hubEdgePaint)
-            brassPaint.shader = null
-            canvas.drawCircle(cx, cy, radius * 0.038f, darkPaint)
-
-            // A single highlight on the upper-left rim.
-            rect.set(cx - radius, cy - radius, cx + radius, cy + radius)
-            canvas.drawArc(rect, -145f, 74f, false, highlightPaint)
-
-            // The opening seam, right of the wheel.
-            canvas.drawLine(
-                cx + radius * 0.96f, cy - radius * 0.52f,
-                cx + radius * 0.96f, cy + radius * 0.52f,
-                seamPaint
-            )
-        }
-    }
 }

@@ -10,8 +10,8 @@ android {
         applicationId = "com.example.cardvault"
         minSdk = 30
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 7
+        versionName = "0.2.5"
         // Phone-only APK: skip x86/x86_64 (emulators) and legacy 32-bit ARM.
         // ML Kit's OCR pipeline is ~37 MB of this APK when all four ABIs ship.
         ndk {
