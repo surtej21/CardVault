@@ -1376,6 +1376,13 @@ class MainActivity : Activity() {
         card.addView(row)
     }
 
+    // Older bank records use the original label as their storage key.
+    // Keep both values if an imported account already has a Card PIN.
+    private fun VaultStore.Entry.accountFields(): Map<String, String> {
+        if (kind != "Bank" || "Mobile PIN" !in customFields || "Card PIN" in customFields) return customFields
+        return customFields.mapKeys { (name, _) -> if (name == "Mobile PIN") "Card PIN" else name }
+    }
+
     private fun copyableFields(entry: VaultStore.Entry): List<Triple<String, String, String>> = buildList {
         add(Triple("name", "Name", entry.title))
         if (entry.kind == "Card") {
@@ -1386,7 +1393,7 @@ class MainActivity : Activity() {
         }
         if (entry.username.isNotBlank()) add(Triple("username", "Username", entry.username))
         if (entry.secret.isNotBlank()) add(Triple("password", "Password", entry.secret))
-        entry.customFields.forEach { (key, value) -> if (value.isNotBlank()) add(Triple("custom:$key", key, value)) }
+        entry.accountFields().forEach { (key, value) -> if (value.isNotBlank()) add(Triple("custom:$key", key, value)) }
         if (entry.notes.isNotBlank()) add(Triple("notes", "Notes", entry.notes))
     }
 
@@ -1997,13 +2004,14 @@ class MainActivity : Activity() {
                 "Routing / IFSC" to "Routing number or IFSC code",
                 "Customer ID" to "Customer or CIF ID",
                 "Login ID" to "Internet banking login ID",
-                "Mobile PIN" to "UPI / app quick PIN",
+                "Card PIN" to "Debit or credit card PIN",
                 "MPIN" to "Bank MPIN (4-6 digits)",
                 "Internet banking password" to "Net-banking password"
             )
-            val keys = (hints.keys.toList() + editing?.customFields?.keys.orEmpty()).distinct()
+            val savedFields = editing?.accountFields().orEmpty()
+            val keys = (hints.keys.toList() + savedFields.keys).distinct()
             keys.forEach { key ->
-                custom[key] = field(key, hints[key].orEmpty(), true, editing?.customFields?.get(key).orEmpty())
+                custom[key] = field(key, hints[key].orEmpty(), true, savedFields[key].orEmpty())
             }
         }
 
@@ -2204,7 +2212,7 @@ class MainActivity : Activity() {
                 if (entry.expiry.isNotBlank()) fields["Expiry"] = entry.expiry
                 if (entry.cvv.isNotBlank()) fields["CVV"] = entry.cvv
             }
-            entry.customFields.forEach { (key, value) -> if (value.isNotBlank()) fields[key] = value }
+            entry.accountFields().forEach { (key, value) -> if (value.isNotBlank()) fields[key] = value }
         }
         if (entry.notes.isNotBlank()) fields["Notes"] = entry.notes
 
