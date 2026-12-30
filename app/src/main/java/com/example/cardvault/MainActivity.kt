@@ -149,6 +149,9 @@ class MainActivity : Activity() {
     }
 
     private var recoveryUnlockMode = false
+    private var unlockPayload: VaultStore.BiometricPayload? = null
+    private var unlockSignal: CancellationSignal? = null
+    private var promptOnOpen = true
     private val predictiveBackCallback = OnBackInvokedCallback {
         if (!handleBackPress()) finish()
     }
@@ -286,6 +289,24 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         enforceDeadline()
+        // A system prompt may pause and resume this activity. Consume the
+        // attempt even on an unlocked visit so manual locking stays locked.
+        if (promptOnOpen) {
+            promptOnOpen = false
+            unlockPayload?.let { unlockBiometric(it) }
+        }
+    }
+
+    override fun onStop() {
+        promptOnOpen = true
+        cancelBiometricUnlock()
+        super.onStop()
+    }
+
+    private fun cancelBiometricUnlock() {
+        val signal = unlockSignal
+        unlockSignal = null
+        signal?.cancel()
     }
 
     override fun onUserInteraction() {
@@ -369,6 +390,8 @@ class MainActivity : Activity() {
     // SCREEN SHELL
     // ==========================================
     private fun render(preserveScroll: Boolean = false) {
+        cancelBiometricUnlock()
+        unlockPayload = null
         cardDeck = null
         detailCard = null
         val previousScroll = if (preserveScroll && ::contentScroll.isInitialized) contentScroll.scrollY else 0
@@ -752,6 +775,7 @@ class MainActivity : Activity() {
 
         val biometric = VaultStore.biometricPayload(this)
         if (biometric != null) {
+            unlockPayload = biometric
             secondaryBtn("Unlock with fingerprint", R.drawable.ic_fingerprint) { unlockBiometric(biometric) }
         }
 
@@ -2441,35 +2465,56 @@ class MainActivity : Activity() {
     }
 
     private fun unlockBiometric(payload: VaultStore.BiometricPayload) {
-        val cipher = runCatching { VaultStore.biometricDecryptCipher(payload) }.getOrElse {
-            VaultStore.clearBiometric(this)
-            message("Fingerprint key is unavailable. Use your master password or recovery key.")
-            render()
+        if (unlockSignal != null || session != null || unlockPayload !== payload || isFinishing || isDestroyed) return
+        val cipher = runCatching { VaultStore.biometricDecryptCipher(payload) }.getOrElse { error ->
+            if (error is android.security.keystore.KeyPermanentlyInvalidatedException) {
+                VaultStore.clearBiometric(this)
+                render()
+            }
+            message("Biometric unlock is unavailable. Use your master password or recovery key.")
             return
         }
-        val prompt = BiometricPrompt.Builder(this)
-            .setTitle("Unlock Aura Vault")
-            .setSubtitle("Use your enrolled fingerprint")
-            .setNegativeButton("Cancel", mainExecutor) { _, _ -> }
-            .build()
-        prompt.authenticate(
-            BiometricPrompt.CryptoObject(cipher),
-            CancellationSignal(),
-            mainExecutor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    runCatching { VaultStore.decryptBiometric(result.cryptoObject!!.cipher!!, payload) }
-                        .onSuccess { dek ->
-                            window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                            session = VaultStore.Session(dek, VaultStore.entriesWithDek(this@MainActivity, dek))
-                            recoveryUnlockMode = false
-                            render()
-                            root.post { resumePendingImportIfAny() }
-                        }
-                        .onFailure { message("Fingerprint unlock failed. Use your master password or recovery key.") }
-                }
+        val signal = CancellationSignal()
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (unlockSignal === signal) unlockSignal = null
             }
-        )
+
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                if (unlockSignal !== signal) return
+                unlockSignal = null
+                if (isFinishing || isDestroyed || session != null || unlockPayload !== payload) return
+                runCatching {
+                    val dek = VaultStore.decryptBiometric(result.cryptoObject!!.cipher!!, payload)
+                    try {
+                        VaultStore.Session(dek, VaultStore.entriesWithDek(this@MainActivity, dek))
+                    } catch (error: Exception) {
+                        dek.fill(0)
+                        throw error
+                    }
+                }.onSuccess {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    session = it
+                    recoveryUnlockMode = false
+                    render()
+                    root.post { resumePendingImportIfAny() }
+                }.onFailure { message("Biometric unlock failed. Use your master password or recovery key.") }
+            }
+        }
+        unlockSignal = signal
+        try {
+            BiometricPrompt.Builder(this)
+                .setTitle("Unlock Aura Vault")
+                .setSubtitle("Use your enrolled biometric")
+                .setNegativeButton("Use password", mainExecutor) { _, _ ->
+                    if (unlockSignal === signal) unlockSignal = null
+                }
+                .build()
+                .authenticate(BiometricPrompt.CryptoObject(cipher), signal, mainExecutor, callback)
+        } catch (error: RuntimeException) {
+            cancelBiometricUnlock()
+            message("Biometric unlock is unavailable. Use your master password or recovery key.")
+        }
     }
 
     // ==========================================
